@@ -1,0 +1,18 @@
+# Local IDE state
+/.idea/
+/android/.idea/
+
+# Local SDK configuration, caches and build output
+**/local.properties
+**/.gradle/
+**/.kotlin/
+**/build/
+*.iml
+*.log
+
+# Signing credentials and local secrets
+*.jks
+*.keystore
+.env
+.env.*
+!.env.example
