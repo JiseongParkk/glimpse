@@ -171,13 +171,22 @@ Resources:
       Events:
         CreateAlbum:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: /albums }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums
         ListAlbums:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /albums }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums
         GetAlbum:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /albums/{albumId} }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}
 
   PhotosFunction:
     Type: AWS::Serverless::Function
@@ -199,16 +208,28 @@ Resources:
       Events:
         CreateUpload:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: /albums/{albumId}/photos/uploads }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/uploads
         CompleteUpload:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: /albums/{albumId}/photos/{photoId}/complete }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/{photoId}/complete
         ListPhotos:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /albums/{albumId}/photos }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/photos
         DownloadPhoto:
           Type: HttpApi
-          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /albums/{albumId}/photos/{photoId}/download }
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/photos/{photoId}/download
 
   AlbumsLogGroup:
     Type: AWS::Logs::LogGroup
