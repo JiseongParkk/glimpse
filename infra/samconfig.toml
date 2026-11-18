@@ -1,0 +1,18 @@
+# No credentials or account IDs belong in this file.
+version = 0.1
+
+[default.global.parameters]
+stack_name = "glimpse-dev"
+
+[default.build.parameters]
+cached = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+region = "ap-northeast-2"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+parameter_overrides = "Stage=dev"
