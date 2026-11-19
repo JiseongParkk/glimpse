@@ -1,6 +1,21 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+}
+
+// Deployment values (not secrets) come from android/local.properties, which is
+// never committed. Missing values keep the app in local preview mode.
+val localProperties = Properties().apply {
+    providers.fileContents(rootProject.layout.projectDirectory.file("local.properties"))
+        .asText.orNull?.let { load(it.reader()) }
+}
+
+fun glimpseValue(name: String): String {
+    val value = localProperties.getProperty(name) ?: providers.gradleProperty(name).orNull ?: ""
+    require(!value.contains('"') && !value.contains('\\')) { "$name must not contain quotes or backslashes" }
+    return "\"$value\""
 }
 
 android {
@@ -17,6 +32,10 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("String", "GLIMPSE_API_BASE_URL", glimpseValue("glimpse.apiBaseUrl"))
+        buildConfigField("String", "GLIMPSE_COGNITO_REGION", glimpseValue("glimpse.cognitoRegion"))
+        buildConfigField("String", "GLIMPSE_COGNITO_CLIENT_ID", glimpseValue("glimpse.cognitoClientId"))
     }
 
     buildTypes {
@@ -33,6 +52,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -45,7 +65,11 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
     testImplementation(libs.junit)
+    // Real org.json for JVM unit tests (android.jar only has stubs).
+    testImplementation(libs.json)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

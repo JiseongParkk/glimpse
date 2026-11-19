@@ -55,8 +55,16 @@ private sealed interface PreviewState {
     data class Ready(val photo: PhotoPreview) : PreviewState
 }
 
+/**
+ * Photo selection and preview. [selectedContent] is shown under a successfully
+ * previewed photo; it receives the photo and a key that changes on every new pick.
+ */
 @Composable
-fun PhotoPickerScreen(albumTitle: String? = null, onBack: (() -> Unit)? = null) {
+fun PhotoPickerScreen(
+    albumTitle: String? = null,
+    onBack: (() -> Unit)? = null,
+    selectedContent: (@Composable (uri: Uri, selectionKey: String) -> Unit)? = null,
+) {
     var selectedUri by rememberSaveable { mutableStateOf<String?>(null) }
     var selectionVersion by rememberSaveable { mutableStateOf(0) }
     val resolver = LocalContext.current.contentResolver
@@ -151,6 +159,10 @@ fun PhotoPickerScreen(albumTitle: String? = null, onBack: (() -> Unit)? = null) 
                             Text(stringResource(R.string.clear_photo))
                         }
                     }
+                }
+                val uri = selectedUri
+                if (selectedContent != null && uri != null && preview is PreviewState.Ready) {
+                    selectedContent(Uri.parse(uri), "$uri#$selectionVersion")
                 }
             }
         }
