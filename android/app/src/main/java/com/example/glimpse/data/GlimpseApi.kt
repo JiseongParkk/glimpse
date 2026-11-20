@@ -66,6 +66,33 @@ class GlimpseApi(
         }
     }
 
+    fun albumDetail(albumId: String): AlbumDetail {
+        val json = call("GET", "/albums/${segment(albumId)}")
+        return AlbumDetail(
+            Album(json.getString("albumId"), json.getString("title"), json.getString("status"), json.getString("role")),
+            json.optInt("memberCount", 1),
+        )
+    }
+
+    fun createInvite(albumId: String): Invite {
+        val json = call("POST", "/albums/${segment(albumId)}/invites")
+        return Invite(json.getString("inviteId"), json.getString("inviteUrl"), json.getString("expiresAt"))
+    }
+
+    fun revokeInvite(albumId: String, inviteId: String) {
+        call("DELETE", "/albums/${segment(albumId)}/invites/${segment(inviteId)}")
+    }
+
+    /** Returns the joined album. Joining again is harmless and returns the same album. */
+    fun acceptInvite(token: String): Album {
+        val json = call("POST", "/invitations/accept", JSONObject().put("token", token))
+        return Album(json.getString("albumId"), json.getString("title"), "ACTIVE", json.getString("role"))
+    }
+
+    fun leaveAlbum(albumId: String) {
+        call("DELETE", "/albums/${segment(albumId)}/members/me")
+    }
+
     fun complete(albumId: String, photoId: String, requestId: String): String =
         call(
             "POST",

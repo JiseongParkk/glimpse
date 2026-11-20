@@ -6,9 +6,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.glimpse.data.Album
+import com.example.glimpse.data.AlbumDetail
 import com.example.glimpse.data.AlbumPhoto
 import com.example.glimpse.data.GlimpseException
 import com.example.glimpse.data.GlimpseRepository
+import com.example.glimpse.data.Invite
 import com.example.glimpse.data.PhotoFile
 import com.example.glimpse.data.UploadStep
 import com.example.glimpse.ui.photo.ThumbnailCache
@@ -26,7 +28,14 @@ sealed interface Loadable<out T> {
 sealed interface ActionState {
     data object Idle : ActionState
     data object Busy : ActionState
-    data class Failed(val message: String) : ActionState
+    data class Failed(val message: String, val code: String = "") : ActionState
+}
+
+sealed interface InviteState {
+    data object None : InviteState
+    data object Busy : InviteState
+    data class Ready(val invite: Invite, val revoked: Boolean = false) : InviteState
+    data class Failed(val message: String) : InviteState
 }
 
 sealed interface UploadState {
@@ -58,10 +67,6 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
 
     private var photosJob: Job? = null
 
-    init {
-        if (signedIn) refreshAlbums()
-    }
-
     fun signIn(email: String, password: String) {
         if (signInState == ActionState.Busy) return
         signInState = ActionState.Busy
@@ -72,7 +77,166 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
                 refreshAlbums()
                 ActionState.Idle
             } catch (error: GlimpseException) {
-                ActionState.Failed(error.message)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    // ----- Account creation and recovery (M2, screen S01) -----
+
+    var authState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    fun clearAuthErrors() {
+        if (authState != ActionState.Busy) authState = ActionState.Idle
+        if (signInState != ActionState.Busy) signInState = ActionState.Idle
+    }
+
+    private fun runAuth(block: suspend () -> Unit, onSuccess: () -> Unit) {
+        if (authState == ActionState.Busy) return
+        authState = ActionState.Busy
+        viewModelScope.launch {
+            authState = try {
+                block()
+                onSuccess()
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    fun signUp(email: String, password: String, onCodeSent: () -> Unit) =
+        runAuth({ repository.signUp(email, password) }, onCodeSent)
+
+    /** Confirms the email code, then signs in with the password the user just chose. */
+    fun confirmSignUp(email: String, code: String, password: String) = runAuth({
+        repository.confirmSignUp(email, code)
+        repository.signIn(email, password)
+    }) {
+        signedIn = true
+        refreshAlbums()
+    }
+
+    fun resendCode(email: String, onSent: () -> Unit) = runAuth({ repository.resendCode(email) }, onSent)
+
+    fun forgotPassword(email: String, onCodeSent: () -> Unit) =
+        runAuth({ repository.forgotPassword(email) }, onCodeSent)
+
+    fun resetPassword(email: String, code: String, newPassword: String, onDone: () -> Unit) =
+        runAuth({ repository.confirmForgotPassword(email, code, newPassword) }, onDone)
+
+    // ----- Invites and joining (M2, SD-01) -----
+
+    /** Token from an invite link. Kept in memory only, until the user accepts or dismisses it. */
+    var pendingInvite by mutableStateOf<String?>(null)
+        private set
+    var joinState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    fun offerInvite(token: String) {
+        pendingInvite = token
+        joinState = ActionState.Idle
+    }
+
+    fun dismissInvite() {
+        if (joinState == ActionState.Busy) return
+        pendingInvite = null
+        joinState = ActionState.Idle
+    }
+
+    fun acceptInvite(onJoined: (albumId: String) -> Unit) {
+        val token = pendingInvite ?: return
+        if (joinState == ActionState.Busy) return
+        joinState = ActionState.Busy
+        viewModelScope.launch {
+            joinState = try {
+                val album = repository.acceptInvite(token)
+                pendingInvite = null
+                albums = try {
+                    Loadable.Ready(repository.albums())
+                } catch (_: GlimpseException) {
+                    Loadable.Ready(listOf(album))
+                }
+                onJoined(album.id)
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    // ----- Album settings (M2, screen S07) -----
+
+    var detailAlbumId by mutableStateOf<String?>(null)
+        private set
+    var detail by mutableStateOf<Loadable<AlbumDetail>>(Loadable.Loading)
+        private set
+    var invite by mutableStateOf<InviteState>(InviteState.None)
+        private set
+    var leaveState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    fun openSettings(albumId: String) {
+        if (detailAlbumId != albumId) {
+            detailAlbumId = albumId
+            invite = InviteState.None
+            leaveState = ActionState.Idle
+        }
+        detail = Loadable.Loading
+        viewModelScope.launch {
+            detail = try {
+                Loadable.Ready(repository.albumDetail(albumId))
+            } catch (error: GlimpseException) {
+                handle(error)
+                Loadable.Failed(error.message)
+            }
+        }
+    }
+
+    fun createInvite(albumId: String) {
+        if (invite == InviteState.Busy) return
+        invite = InviteState.Busy
+        viewModelScope.launch {
+            invite = try {
+                InviteState.Ready(repository.createInvite(albumId))
+            } catch (error: GlimpseException) {
+                handle(error)
+                InviteState.Failed(error.message)
+            }
+        }
+    }
+
+    fun revokeInvite(albumId: String) {
+        val current = invite as? InviteState.Ready ?: return
+        invite = InviteState.Busy
+        viewModelScope.launch {
+            invite = try {
+                repository.revokeInvite(albumId, current.invite.id)
+                current.copy(revoked = true)
+            } catch (error: GlimpseException) {
+                handle(error)
+                InviteState.Failed(error.message)
+            }
+        }
+    }
+
+    fun leaveAlbum(albumId: String, onLeft: () -> Unit) {
+        if (leaveState == ActionState.Busy) return
+        leaveState = ActionState.Busy
+        viewModelScope.launch {
+            leaveState = try {
+                repository.leaveAlbum(albumId)
+                ThumbnailCache.clear()
+                photosAlbumId = null
+                detailAlbumId = null
+                onLeft()
+                refreshAlbums()
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
             }
         }
     }
@@ -87,6 +251,13 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         photosAlbumId = null
         upload = UploadState.Idle
         createState = ActionState.Idle
+        detailAlbumId = null
+        detail = Loadable.Loading
+        invite = InviteState.None
+        leaveState = ActionState.Idle
+        joinState = ActionState.Idle
+        authState = ActionState.Idle
+        // A pending invite stays, so the next account to sign in can still accept it.
     }
 
     fun refreshAlbums() {
@@ -171,5 +342,10 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
 
     private fun handle(error: GlimpseException) {
         if (error.code == "SESSION_EXPIRED") signOut()
+    }
+
+    // Last, so every property above is initialized before the first load runs.
+    init {
+        if (signedIn) refreshAlbums()
     }
 }

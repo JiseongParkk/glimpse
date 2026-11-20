@@ -32,9 +32,10 @@ import com.example.glimpse.data.UploadStep
 import com.example.glimpse.data.readPhotoForUpload
 import com.example.glimpse.ui.ActionState
 import com.example.glimpse.ui.GlimpseViewModel
+import com.example.glimpse.ui.InviteInbox
 import com.example.glimpse.ui.Loadable
 import com.example.glimpse.ui.UploadState
-import com.example.glimpse.ui.auth.LoginScreen
+import com.example.glimpse.ui.auth.AuthFlow
 import com.example.glimpse.ui.photo.PhotoPickerScreen
 import com.example.glimpse.ui.photo.RemoteThumbnail
 import java.util.UUID
@@ -50,19 +51,35 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
     LaunchedEffect(model.signedIn) {
         if (!model.signedIn) route = "list"
     }
+    // Invite links opened from outside the app (MainActivity) arrive here.
+    val incoming = InviteInbox.token
+    LaunchedEffect(incoming) {
+        if (incoming != null) {
+            model.offerInvite(incoming)
+            InviteInbox.token = null
+        }
+    }
     if (!model.signedIn) {
-        LoginScreen(state = model.signInState, onSignIn = model::signIn)
+        AuthFlow(model)
         return
     }
 
     val albums = (model.albums as? Loadable.Ready)?.value.orEmpty()
     val selected = albums.firstOrNull { it.id == selectedId }
     val backToList = { route = "list" }
-    BackHandler(enabled = route == "detail" || route == "photo") {
-        route = if (route == "photo") "detail" else "list"
+    BackHandler(enabled = route == "detail" || route == "photo" || route == "settings") {
+        route = if (route == "photo" || route == "settings") "detail" else "list"
+    }
+
+    if (model.pendingInvite != null) {
+        JoinInviteDialog(model, onJoined = { albumId -> selectedId = albumId; route = "detail" })
     }
 
     when {
+        route == "settings" && selected != null -> AlbumSettingsScreen(
+            model = model, album = selected, onBack = { route = "detail" },
+            onLeft = { selectedId = null; route = "list" },
+        )
         route == "create" -> CreateAlbumScreen(
             state = model.createState,
             isRemote = model.isRemote,
@@ -71,7 +88,8 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
         )
         route == "photo" && selected != null -> UploadPhotoScreen(model, selected, onBack = { route = "detail" })
         route == "detail" && selected != null -> AlbumDetailScreen(
-            model = model, album = selected, onBack = backToList, onAddPhoto = { route = "photo" }
+            model = model, album = selected, onBack = backToList, onAddPhoto = { route = "photo" },
+            onSettings = { route = "settings" },
         )
         else -> AlbumListScreen(
             model = model,
@@ -137,6 +155,9 @@ private fun AlbumListScreen(model: GlimpseViewModel, onCreate: () -> Unit, onOpe
                     Button(onClick = onCreate, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.create_album))
                     }
+                }
+                if (model.isRemote) {
+                    item { JoinWithLinkButton(model) }
                 }
                 when (state) {
                     Loadable.Loading -> item {
@@ -246,7 +267,13 @@ private fun CreateAlbumScreen(
 }
 
 @Composable
-private fun AlbumDetailScreen(model: GlimpseViewModel, album: Album, onBack: () -> Unit, onAddPhoto: () -> Unit) {
+private fun AlbumDetailScreen(
+    model: GlimpseViewModel,
+    album: Album,
+    onBack: () -> Unit,
+    onAddPhoto: () -> Unit,
+    onSettings: () -> Unit,
+) {
     LaunchedEffect(album.id) {
         if (model.photosAlbumId != album.id) model.loadPhotos(album.id)
     }
@@ -255,7 +282,15 @@ private fun AlbumDetailScreen(model: GlimpseViewModel, album: Album, onBack: () 
         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                TextButton(onClick = onBack) { Text(stringResource(R.string.back_to_albums)) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onBack, modifier = Modifier.weight(1f, fill = false)) {
+                        Text(stringResource(R.string.back_to_albums))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (model.isRemote) {
+                        TextButton(onClick = onSettings) { Text(stringResource(R.string.album_settings)) }
+                    }
+                }
                 Text(album.title, style = MaterialTheme.typography.headlineMedium)
                 Text(roleLabel(album), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (!model.isRemote) PreviewNotice()

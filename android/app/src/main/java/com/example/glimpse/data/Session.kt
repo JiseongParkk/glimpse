@@ -21,6 +21,17 @@ class Session(
         tokens = null
     }
 
+    fun signUp(email: String, password: String) = auth.signUp(email.trim(), password)
+
+    fun confirmSignUp(email: String, code: String) = auth.confirmSignUp(email.trim(), code.trim())
+
+    fun resendCode(email: String) = auth.resendCode(email.trim())
+
+    fun forgotPassword(email: String) = auth.forgotPassword(email.trim())
+
+    fun confirmForgotPassword(email: String, code: String, newPassword: String) =
+        auth.confirmForgotPassword(email.trim(), code.trim(), newPassword)
+
     /** A valid access token, refreshed when it is about to expire or when [forceRefresh] is set. */
     @Synchronized
     fun accessToken(forceRefresh: Boolean = false): String {
