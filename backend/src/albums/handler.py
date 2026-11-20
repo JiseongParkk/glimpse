@@ -1,14 +1,16 @@
-"""Album API: POST /albums, GET /albums, GET /albums/{albumId} (design section 08).
+"""Album API (design section 08): create, list and detail here; invites,
+joining and leaving in albums/members.py.
 
-M1 scope: albums become ACTIVE immediately. The Rekognition Collection and the
-PROVISIONING step are added with face search (M3); invites and leaving come in M2.
+Albums become ACTIVE immediately. The Rekognition Collection and the
+PROVISIONING step are added with face search (M3); album deletion with cleanup in M4.
 """
 
 import uuid
 
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
+from albums import members
 from common import keys
 from common.access import require_member
 from common.aws import dynamodb, dynamodb_resource, table, table_name, to_ddb
@@ -125,6 +127,22 @@ def list_albums(request):
     return 200, {"items": items, "nextToken": encode_cursor(last_key) if last_key else None}
 
 
+def _active_member_count(album_id: str) -> int:
+    query = {
+        "KeyConditionExpression": Key("PK").eq(keys.album_pk(album_id))
+        & Key("SK").begins_with(keys.MEMBER_PREFIX),
+        "FilterExpression": Attr("status").eq("ACTIVE"),
+        "Select": "COUNT",
+    }
+    count = 0
+    while True:
+        response = table().query(**query)
+        count += response.get("Count", 0)
+        if "LastEvaluatedKey" not in response:
+            return count
+        query["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+
 def get_album(request):
     album, membership = require_member(request.path_id("albumId"), request.user_id)
     return 200, {
@@ -132,6 +150,7 @@ def get_album(request):
         "title": album["title"],
         "status": album["status"],
         "role": membership["role"],
+        "memberCount": _active_member_count(album["albumId"]),
     }
 
 
@@ -139,4 +158,5 @@ handler = make_handler({
     "POST /albums": create_album,
     "GET /albums": list_albums,
     "GET /albums/{albumId}": get_album,
+    **members.ROUTES,
 })

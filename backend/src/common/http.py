@@ -81,6 +81,12 @@ class Request:
             raise not_found()
         return value
 
+    def path_value(self, name: str, pattern: "re.Pattern") -> str:
+        value = (self.event.get("pathParameters") or {}).get(name)
+        if not isinstance(value, str) or not pattern.match(value):
+            raise not_found()
+        return value
+
     def query(self, name: str):
         return (self.event.get("queryStringParameters") or {}).get(name)
 
