@@ -8,10 +8,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumDetail
 import com.example.glimpse.data.AlbumPhoto
+import com.example.glimpse.data.FACE_CONSENT_VERSION
+import com.example.glimpse.data.FaceProfile
 import com.example.glimpse.data.GlimpseException
 import com.example.glimpse.data.GlimpseRepository
 import com.example.glimpse.data.Invite
 import com.example.glimpse.data.PhotoFile
+import com.example.glimpse.data.SearchResult
 import com.example.glimpse.data.UploadStep
 import com.example.glimpse.ui.photo.ThumbnailCache
 import kotlinx.coroutines.Dispatchers
@@ -231,12 +234,112 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
                 ThumbnailCache.clear()
                 photosAlbumId = null
                 detailAlbumId = null
+                faceAlbumId = null
+                search = null
                 onLeft()
                 refreshAlbums()
                 ActionState.Idle
             } catch (error: GlimpseException) {
                 handle(error)
                 ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    // ----- Face profile and my-photo search (M3, screens S05 and S03 "내 사진") -----
+
+    var faceAlbumId by mutableStateOf<String?>(null)
+        private set
+    var faceProfile by mutableStateOf<Loadable<FaceProfile>>(Loadable.Loading)
+        private set
+    var faceRegistration by mutableStateOf<UploadState>(UploadState.Idle)
+        private set
+    var faceDeleteState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+    /** Null until a search has been started for [faceAlbumId]. */
+    var search by mutableStateOf<Loadable<SearchResult>?>(null)
+        private set
+
+    /** Load the caller's profile for this album; results from another album are cleared. */
+    fun openFace(albumId: String) {
+        if (faceAlbumId != albumId) {
+            faceAlbumId = albumId
+            search = null
+            faceRegistration = UploadState.Idle
+            faceDeleteState = ActionState.Idle
+        }
+        faceProfile = Loadable.Loading
+        viewModelScope.launch {
+            faceProfile = try {
+                Loadable.Ready(repository.faceProfile(albumId))
+            } catch (error: GlimpseException) {
+                handle(error)
+                Loadable.Failed(error.message)
+            }
+        }
+    }
+
+    fun registerFace(albumId: String, read: () -> PhotoFile) {
+        if (faceRegistration is UploadState.Reading || faceRegistration is UploadState.InProgress) return
+        faceRegistration = UploadState.Reading
+        viewModelScope.launch {
+            faceRegistration = try {
+                val file = withContext(Dispatchers.IO) {
+                    try {
+                        read()
+                    } catch (error: GlimpseException) {
+                        throw error
+                    } catch (_: Exception) {
+                        throw GlimpseException("READ_FAILED", "사진을 읽지 못했어요. 다른 사진을 선택해 주세요.", false)
+                    }
+                }
+                val profile = repository.registerFace(albumId, file) { step ->
+                    faceRegistration = UploadState.InProgress(step)
+                }
+                faceProfile = Loadable.Ready(profile)
+                search = null
+                UploadState.Done
+            } catch (error: GlimpseException) {
+                handle(error)
+                UploadState.Failed(error.message, error.retryable)
+            }
+        }
+    }
+
+    fun resetFaceRegistration() {
+        if (faceRegistration !is UploadState.Reading && faceRegistration !is UploadState.InProgress) {
+            faceRegistration = UploadState.Idle
+        }
+    }
+
+    fun deleteFace(albumId: String) {
+        if (faceDeleteState == ActionState.Busy) return
+        faceDeleteState = ActionState.Busy
+        viewModelScope.launch {
+            faceDeleteState = try {
+                repository.deleteFace(albumId)
+                faceProfile = Loadable.Ready(FaceProfile("REVOKED", null, FACE_CONSENT_VERSION))
+                search = null
+                faceRegistration = UploadState.Idle
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    fun searchMyPhotos(albumId: String) {
+        if (search == Loadable.Loading) return
+        search = Loadable.Loading
+        viewModelScope.launch {
+            search = try {
+                Loadable.Ready(repository.searchMyPhotos(albumId))
+            } catch (error: GlimpseException) {
+                handle(error)
+                // The profile changed elsewhere (revoked, left): show the registration prompt again.
+                if (error.code == "PROFILE_REQUIRED") openFace(albumId)
+                Loadable.Failed(error.message)
             }
         }
     }
@@ -257,6 +360,11 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         leaveState = ActionState.Idle
         joinState = ActionState.Idle
         authState = ActionState.Idle
+        faceAlbumId = null
+        faceProfile = Loadable.Loading
+        faceRegistration = UploadState.Idle
+        faceDeleteState = ActionState.Idle
+        search = null
         // A pending invite stays, so the next account to sign in can still accept it.
     }
 
