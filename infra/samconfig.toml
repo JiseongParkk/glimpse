@@ -16,3 +16,18 @@ capabilities = "CAPABILITY_IAM"
 confirm_changeset = true
 resolve_s3 = true
 parameter_overrides = "Stage=dev"
+
+# AWS Academy Learner Lab: only us-east-1/us-west-2, no new IAM roles.
+# Use with: sam deploy --config-env learnerlab
+[learnerlab.global.parameters]
+stack_name = "glimpse-dev"
+
+[learnerlab.validate.parameters]
+lint = true
+
+[learnerlab.deploy.parameters]
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+parameter_overrides = "Stage=dev ExistingLambdaRole=LabRole"

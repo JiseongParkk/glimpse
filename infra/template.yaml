@@ -10,6 +10,17 @@ Parameters:
     Default: dev
     AllowedValues: [dev]
     Description: Deployment stage. Only a single dev environment exists for now.
+  ExistingLambdaRole:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]*$"
+    Description: >
+      Leave empty to create least-privilege roles for each function. Set to an
+      existing role name (LabRole in AWS Academy Learner Lab, which cannot create
+      IAM roles) to run both functions with that role instead.
+
+Conditions:
+  CreateRoles: !Equals [!Ref ExistingLambdaRole, ""]
 
 Globals:
   Function:
@@ -159,15 +170,91 @@ Resources:
               Bool:
                 aws:SecureTransport: "false"
 
+  # ---------- Function roles (design section 19: one role per function) ----------
+  # Created only when ExistingLambdaRole is empty. Learner Lab uses LabRole instead.
+  AlbumsRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-table
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !GetAtt Table.Arn
+                  - !Sub ${Table.Arn}/index/*
+
+  PhotosRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-table-and-originals
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !GetAtt Table.Arn
+                  - !Sub ${Table.Arn}/index/*
+              - Sid: OriginalPhotosOnly
+                Effect: Allow
+                Action:
+                  - s3:PutObject # signs the upload URL
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/originals/*
+
   # ---------- Functions ----------
   AlbumsFunction:
     Type: AWS::Serverless::Function
     Properties:
       Handler: albums.handler.handler
       Description: Album create, list and detail
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref Table
+      Role: !If
+        - CreateRoles
+        - !GetAtt AlbumsRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
       Events:
         CreateAlbum:
           Type: HttpApi
@@ -194,17 +281,10 @@ Resources:
       Handler: photos.handler.handler
       Description: Photo upload URL, upload confirmation, list and download
       Timeout: 30 # complete reads up to 5MB to verify the checksum
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref Table
-        - Statement:
-            - Sid: OriginalPhotosOnly
-              Effect: Allow
-              Action:
-                - s3:PutObject # signs the upload URL
-                - s3:GetObject
-                - s3:GetObjectVersion
-              Resource: !Sub ${PhotoBucket.Arn}/originals/*
+      Role: !If
+        - CreateRoles
+        - !GetAtt PhotosRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
       Events:
         CreateUpload:
           Type: HttpApi
