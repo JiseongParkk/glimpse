@@ -1,0 +1,298 @@
+"""Photo API (design section 09, sequence SD-02).
+
+POST /albums/{albumId}/photos/uploads              -> presigned PUT URL
+POST /albums/{albumId}/photos/{photoId}/complete   -> verify, pin VersionId, QUEUED + Job
+GET  /albums/{albumId}/photos                      -> confirmed photos with display URLs
+GET  /albums/{albumId}/photos/{photoId}/download   -> short-lived URL for the pinned version
+"""
+
+import base64
+import binascii
+import hashlib
+import uuid
+
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+from common import keys
+from common.access import require_member
+from common.aws import bucket_name, dynamodb, s3, table, table_name, to_ddb
+from common.http import (
+    ApiError,
+    bad_request,
+    decode_cursor,
+    encode_cursor,
+    iso,
+    iso_after,
+    make_handler,
+    not_found,
+    now,
+    request_id_field,
+    string_field,
+)
+
+PHOTO_NAMESPACE = uuid.UUID("b3c2a9d4-1e7f-4a60-8d2b-5c9e0f6a7b81")
+MAX_PHOTO_BYTES = 5 * 1024 * 1024  # proposed app policy, design section 09
+FILE_NAME_MAX_LENGTH = 255
+UPLOAD_URL_SECONDS = 300
+VIEW_URL_SECONDS = 60
+FILE_SIGNATURES = {
+    "image/jpeg": b"\xff\xd8\xff",
+    "image/png": b"\x89PNG\r\n\x1a\n",
+}
+FILE_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png"}
+# UPLOADING is not confirmed yet; DELETING/DELETED are hidden (design section 18).
+VISIBLE_STATUSES = {"QUEUED", "PROCESSING", "READY", "NO_FACE", "FAILED"}
+IDEMPOTENT_FIELDS = ("uploaderId", "fileName", "mimeType", "byteSize", "expectedChecksumSha256")
+
+
+def _photo_key(album_id: str, photo_id: str) -> dict:
+    return {"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)}
+
+
+def _get_photo(album_id: str, photo_id: str):
+    return table().get_item(Key=_photo_key(album_id, photo_id), ConsistentRead=True).get("Item")
+
+
+def _checksum_field(data: dict) -> str:
+    value = data.get("checksumSha256")
+    invalid = bad_request("INVALID_CHECKSUM", "checksumSha256는 SHA-256 값의 Base64 문자열이어야 합니다.")
+    if not isinstance(value, str):
+        raise invalid
+    try:
+        digest = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise invalid
+    if len(digest) != 32:
+        raise invalid
+    return value
+
+
+def _byte_size_field(data: dict) -> int:
+    value = data.get("byteSize")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise bad_request("INVALID_BYTE_SIZE", "byteSize는 1 이상의 정수여야 합니다.")
+    if value > MAX_PHOTO_BYTES:
+        raise ApiError(413, "PAYLOAD_TOO_LARGE", "사진은 5MB 이하만 올릴 수 있습니다.")
+    return value
+
+
+def _presigned_get(photo: dict, download: bool = False) -> str:
+    params = {"Bucket": bucket_name(), "Key": photo["s3Key"], "VersionId": photo["versionId"]}
+    if download:
+        # The stored file name is user input, so the attachment name is built from the ID.
+        name = f"{photo['photoId']}{FILE_EXTENSIONS[photo['mimeType']]}"
+        params["ResponseContentDisposition"] = f'attachment; filename="{name}"'
+    return s3().generate_presigned_url("get_object", Params=params, ExpiresIn=VIEW_URL_SECONDS)
+
+
+def create_upload(request):
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    require_member(album_id, user_id)
+    data = request.json()
+    file_name = string_field(data, "fileName", FILE_NAME_MAX_LENGTH, strip=True)
+    mime_type = data.get("mimeType")
+    if mime_type not in FILE_SIGNATURES:
+        raise bad_request("UNSUPPORTED_MEDIA_TYPE", "JPEG 또는 PNG 사진만 올릴 수 있습니다.")
+    byte_size = _byte_size_field(data)
+    checksum = _checksum_field(data)
+    request_id = request_id_field(data)
+
+    photo_id = str(uuid.uuid5(PHOTO_NAMESPACE, f"photo:{album_id}:{user_id}:{request_id}"))
+    object_key = keys.photo_object_key(album_id, photo_id)
+    photo = {
+        **_photo_key(album_id, photo_id),
+        "albumId": album_id,
+        "photoId": photo_id,
+        "uploaderId": user_id,
+        "s3Key": object_key,
+        "fileName": file_name,
+        "mimeType": mime_type,
+        "byteSize": byte_size,
+        "expectedChecksumSha256": checksum,
+        "status": "UPLOADING",
+        "generation": 1,
+        "createdAt": iso(now()),
+    }
+    try:
+        table().put_item(Item=photo, ConditionExpression="attribute_not_exists(PK)")
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        existing = _get_photo(album_id, photo_id)
+        if not existing:
+            raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
+        if any(existing.get(field) != photo[field] for field in IDEMPOTENT_FIELDS):
+            raise ApiError(409, "IDEMPOTENCY_CONFLICT", "같은 requestId로 다른 내용의 요청을 보냈습니다.")
+        if existing["status"] != "UPLOADING":
+            raise ApiError(409, "ALREADY_COMPLETED", "이미 저장이 확정된 사진입니다.")
+        # Same request retried before completion: issue a fresh URL for the same photo.
+
+    upload_url = s3().generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket_name(), "Key": object_key, "ContentType": mime_type},
+        ExpiresIn=UPLOAD_URL_SECONDS,
+    )
+    return 201, {
+        "photoId": photo_id,
+        "uploadUrl": upload_url,
+        "method": "PUT",
+        "requiredHeaders": {"Content-Type": mime_type},
+        "expiresAt": iso_after(UPLOAD_URL_SECONDS),
+    }
+
+
+def _verify_uploaded_object(photo: dict) -> tuple:
+    """Check the uploaded object against what the app declared and return (versionId, etag)."""
+    try:
+        head = s3().head_object(Bucket=bucket_name(), Key=photo["s3Key"])
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            raise ApiError(409, "UPLOAD_NOT_FOUND",
+                           "업로드된 파일이 없습니다. 업로드를 마친 뒤 다시 시도해 주세요.", retryable=True)
+        raise
+    version_id = head.get("VersionId")
+    if not version_id or version_id == "null":
+        raise RuntimeError("Photo bucket must have versioning enabled")
+    expected_size = int(photo["byteSize"])
+    if head.get("ContentLength") != expected_size:
+        raise bad_request("SIZE_MISMATCH", "업로드한 파일 크기가 요청과 다릅니다.")
+    if head.get("ContentType") != photo["mimeType"]:
+        raise bad_request("TYPE_MISMATCH", "업로드한 파일 형식이 요청과 다릅니다.")
+
+    # Read exactly the version we are about to pin, so a later PUT to the same
+    # URL cannot swap the content after verification.
+    body = s3().get_object(Bucket=bucket_name(), Key=photo["s3Key"], VersionId=version_id)["Body"]
+    content = body.read(MAX_PHOTO_BYTES + 1)
+    if len(content) != expected_size:
+        raise bad_request("SIZE_MISMATCH", "업로드한 파일 크기가 요청과 다릅니다.")
+    if not content.startswith(FILE_SIGNATURES[photo["mimeType"]]):
+        raise bad_request("CONTENT_MISMATCH", "파일 내용이 JPEG 또는 PNG가 아닙니다.")
+    checksum = base64.b64encode(hashlib.sha256(content).digest()).decode("ascii")
+    if checksum != photo["expectedChecksumSha256"]:
+        raise bad_request("CHECKSUM_MISMATCH", "파일 체크섬이 요청과 다릅니다. 다시 업로드해 주세요.")
+    return version_id, head.get("ETag", "").strip('"')
+
+
+def complete_upload(request):
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    photo_id = request.path_id("photoId")
+    require_member(album_id, user_id)
+    request.json()  # requestId is accepted for the contract; the photo itself is the idempotency key
+
+    photo = _get_photo(album_id, photo_id)
+    if not photo or photo["uploaderId"] != user_id:
+        raise not_found()
+    if photo["status"] in VISIBLE_STATUSES:
+        return 202, {"photoId": photo_id, "status": photo["status"]}
+    if photo["status"] != "UPLOADING":
+        raise not_found()
+
+    version_id, etag = _verify_uploaded_object(photo)
+    generation = int(photo["generation"])
+    job_id = f"index-photo-{photo_id}-{generation}"
+    confirmed_at = iso(now())
+    pk = keys.album_pk(album_id)
+    job = {
+        "PK": keys.job_pk(job_id),
+        "SK": keys.META,
+        "jobId": job_id,
+        "type": "INDEX_PHOTO",
+        "albumId": album_id,
+        "photoId": photo_id,
+        "generation": generation,
+        "status": "PENDING",
+        "attemptCount": 0,
+        "nextAttemptAt": confirmed_at,
+        "createdAt": confirmed_at,
+    }
+    active_check = {
+        "ConditionExpression": "#s = :active",
+        "ExpressionAttributeNames": {"#s": "status"},
+        "ExpressionAttributeValues": to_ddb({":active": "ACTIVE"}),
+    }
+    try:
+        # Photo state and its analysis Job are written atomically (Outbox, design section 04).
+        dynamodb().transact_write_items(TransactItems=[
+            {"Update": {
+                "TableName": table_name(),
+                "Key": to_ddb(_photo_key(album_id, photo_id)),
+                "UpdateExpression": "SET #s = :queued, versionId = :version, etag = :etag, confirmedAt = :at",
+                "ConditionExpression": "#s = :uploading AND uploaderId = :user",
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": to_ddb({
+                    ":queued": "QUEUED", ":uploading": "UPLOADING", ":user": user_id,
+                    ":version": version_id, ":etag": etag, ":at": confirmed_at,
+                }),
+            }},
+            {"Put": {"TableName": table_name(), "Item": to_ddb(job),
+                     "ConditionExpression": "attribute_not_exists(PK)"}},
+            # Leaving the album or deleting it between the checks above and here
+            # must still reject the completion (UC-04).
+            {"ConditionCheck": {"TableName": table_name(),
+                                "Key": to_ddb({"PK": pk, "SK": keys.member_sk(user_id)}), **active_check}},
+            {"ConditionCheck": {"TableName": table_name(),
+                                "Key": to_ddb({"PK": pk, "SK": keys.META}), **active_check}},
+        ])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        current = _get_photo(album_id, photo_id)
+        if current and current["status"] in VISIBLE_STATUSES:
+            return 202, {"photoId": photo_id, "status": current["status"]}
+        reasons = error.response.get("CancellationReasons") or []
+        if any(reason.get("Code") == "ConditionalCheckFailed" for reason in reasons[2:4]):
+            raise not_found()
+        raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
+    return 202, {"photoId": photo_id, "status": "QUEUED"}
+
+
+def list_photos(request):
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    require_member(album_id, user_id)
+    pk = keys.album_pk(album_id)
+    query = {
+        "KeyConditionExpression": Key("PK").eq(pk) & Key("SK").begins_with(keys.PHOTO_PREFIX),
+        "Limit": request.limit(),
+    }
+    token = request.query("nextToken")
+    if token:
+        query["ExclusiveStartKey"] = decode_cursor(token, {"PK": pk})
+    response = table().query(**query)
+    items = [
+        {
+            "photoId": photo["photoId"],
+            "status": photo["status"],
+            "createdAt": photo["createdAt"],
+            "displayUrl": _presigned_get(photo),
+        }
+        for photo in response.get("Items", [])
+        if photo.get("status") in VISIBLE_STATUSES
+    ]
+    last_key = response.get("LastEvaluatedKey")
+    return 200, {"items": items, "nextToken": encode_cursor(last_key) if last_key else None}
+
+
+def download_photo(request):
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    photo_id = request.path_id("photoId")
+    require_member(album_id, user_id)
+    photo = _get_photo(album_id, photo_id)
+    if not photo or photo.get("status") not in VISIBLE_STATUSES:
+        raise not_found()
+    return 200, {
+        "downloadUrl": _presigned_get(photo, download=True),
+        "expiresAt": iso_after(VIEW_URL_SECONDS),
+    }
+
+
+handler = make_handler({
+    "POST /albums/{albumId}/photos/uploads": create_upload,
+    "POST /albums/{albumId}/photos/{photoId}/complete": complete_upload,
+    "GET /albums/{albumId}/photos": list_photos,
+    "GET /albums/{albumId}/photos/{photoId}/download": download_photo,
+})
