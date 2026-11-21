@@ -12,7 +12,7 @@ AWS SAM 템플릿([template.yaml](template.yaml))으로 개발 환경 하나(`gl
 | DynamoDB `glimpse-dev` | 온디맨드, 단일 테이블 + `GSI1`(사용자별 앨범) |
 | S3 사진 버킷 | 비공개, 버전 관리, SSE-S3 암호화, HTTPS 외 접근 거부 |
 
-`PhotosFunction`의 S3 권한은 `originals/*` 경로의 읽기와 업로드 URL 서명으로만 제한했다.
+일반 계정에서는 함수마다 역할(`AlbumsRole`, `PhotosRole`)을 만들고 필요한 테이블·버킷 경로만 허용한다. `PhotosFunction`의 S3 권한은 `originals/*` 경로의 읽기와 업로드 URL 서명으로만 제한했다. Learner Lab에서는 새 역할을 만들 수 없어 두 함수가 `LabRole`을 함께 쓴다. 이 경우 권한은 `LabRole`의 범위를 따르므로 함수별 최소 권한은 적용되지 않는다.
 
 ## 준비
 
@@ -31,6 +31,26 @@ sam deploy
 ```
 
 `sam deploy`는 변경 내용을 보여 주고 확인을 받은 뒤 적용한다. 끝나면 출력되는 `ApiUrl`, `UserPoolId`, `UserPoolClientId`를 팀에 공유한다. 이 값들은 비밀이 아니다.
+
+### AWS Academy Learner Lab에서 배포
+
+Learner Lab은 `us-east-1`·`us-west-2` 리전만 쓸 수 있고 IAM 역할을 새로 만들 수 없다. `samconfig.toml`의 `learnerlab` 설정이 리전을 `us-east-1`로, 함수 역할을 `LabRole`로 맞춘다.
+
+1. Learner Lab에서 **Start Lab**을 누르고 `AWS` 옆 표시가 초록색이 될 때까지 기다린다.
+2. **AWS Details → AWS CLI: Show**의 내용을 `%USERPROFILE%\.aws\credentials`에 붙여 넣는다. 이 키는 세션이 끝나면 만료되므로 새 세션마다 다시 붙여 넣는다. 저장소나 채팅에 올리지 않는다.
+3. `aws sts get-caller-identity`로 로그인을 확인한다.
+4. 배포한다.
+
+```powershell
+cd infra
+sam validate --config-env learnerlab
+sam build
+sam deploy --config-env learnerlab
+```
+
+- 사용하는 서비스(Cognito, API Gateway HTTP API, Lambda, DynamoDB, S3, CloudWatch Logs)가 Learner Lab Readme의 **Service usage and other restrictions**에 허용돼 있는지 먼저 확인한다. M3에는 Rekognition도 필요하다.
+- Learner Lab 예산(50달러)을 넘기면 실습 환경이 막힐 수 있다. 검증이 끝나면 아래 "정리"로 스택을 지운다.
+- 이후 `aws` 명령에도 `--region us-east-1`을 붙이거나 `aws configure set region us-east-1`로 기본 리전을 맞춘다.
 
 ## 동작 확인 (smoke test)
 
