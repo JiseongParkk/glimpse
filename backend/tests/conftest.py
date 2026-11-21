@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import boto3
@@ -68,6 +69,88 @@ def aws():
         )
         yield s3
         aws_clients.reset()
+
+
+def face_jpeg(*people: str) -> bytes:
+    """A JPEG-looking test image whose 'faces' the fake Rekognition can read back."""
+    return b"\xff\xd8\xff\xe0" + b"PEOPLE:" + ",".join(people).encode() + b";" + os.urandom(16)
+
+
+def _people(image_bytes: bytes) -> list:
+    if b"PEOPLE:" not in image_bytes:
+        return []
+    raw = image_bytes.split(b"PEOPLE:", 1)[1].split(b";", 1)[0].decode()
+    return [name for name in raw.split(",") if name]
+
+
+class FakeRekognition:
+    """In-memory stand-in for the Rekognition calls Glimpse uses.
+
+    A face is a person label embedded in the image (see face_jpeg); searching
+    for a person returns every indexed face with the same label.
+    """
+
+    def __init__(self):
+        from botocore.exceptions import ClientError
+        self._error = ClientError
+        self.collections = {}  # collection -> {face_id: (person, external_id)}
+        self.fail_next = []  # error codes to raise on the next index_faces calls
+        self.calls = []
+
+    def _raise(self, code):
+        raise self._error({"Error": {"Code": code, "Message": code}}, "Fake")
+
+    def create_collection(self, CollectionId):
+        self.calls.append(("create_collection", CollectionId))
+        if CollectionId in self.collections:
+            self._raise("ResourceAlreadyExistsException")
+        self.collections[CollectionId] = {}
+        return {"StatusCode": 200}
+
+    def index_faces(self, CollectionId, Image, ExternalImageId, MaxFaces, **_):
+        self.calls.append(("index_faces", CollectionId, ExternalImageId))
+        if self.fail_next:
+            self._raise(self.fail_next.pop(0))
+        if CollectionId not in self.collections:
+            self._raise("ResourceNotFoundException")
+        records = []
+        for person in _people(Image["Bytes"])[:MaxFaces]:
+            face_id = str(uuid.uuid4())
+            self.collections[CollectionId][face_id] = (person, ExternalImageId)
+            records.append({"Face": {"FaceId": face_id, "ExternalImageId": ExternalImageId}})
+        return {"FaceRecords": records, "UnindexedFaces": []}
+
+    def detect_faces(self, Image, **_):
+        self.calls.append(("detect_faces",))
+        return {"FaceDetails": [{"Confidence": 99.5} for _ in _people(Image["Bytes"])]}
+
+    def search_faces_by_image(self, CollectionId, Image, MaxFaces, FaceMatchThreshold):
+        self.calls.append(("search_faces_by_image", CollectionId))
+        if CollectionId not in self.collections:
+            self._raise("ResourceNotFoundException")
+        people = _people(Image["Bytes"])
+        if not people:
+            self._raise("InvalidParameterException")
+        wanted = people[0]
+        matches = [
+            {"Similarity": 99.0 - index * 0.5, "Face": {"FaceId": face_id}}
+            for index, (face_id, (person, _)) in enumerate(self.collections[CollectionId].items())
+            if person == wanted
+        ]
+        return {"FaceMatches": matches[:MaxFaces]}
+
+    def delete_faces(self, CollectionId, FaceIds):
+        self.calls.append(("delete_faces", CollectionId, tuple(FaceIds)))
+        for face_id in FaceIds:
+            self.collections.get(CollectionId, {}).pop(face_id, None)
+        return {"DeletedFaces": FaceIds}
+
+
+@pytest.fixture
+def rekognition(aws, monkeypatch):
+    fake = FakeRekognition()
+    monkeypatch.setattr(aws_clients, "rekognition", lambda: fake)
+    return fake
 
 
 def call(handler, route, user=USER_A, path=None, query=None, body=None):

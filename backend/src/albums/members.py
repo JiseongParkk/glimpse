@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 from common import keys
 from common.access import require_member
 from common.aws import dynamodb, table, table_name, to_ddb
+from common.faces import revoke_profile
 from common.http import ApiError, iso, not_found, now, string_field
 
 INVITE_SECONDS = 24 * 60 * 60  # proposed default, design section 08
@@ -188,6 +189,7 @@ def leave_album(request):
     if member.get("role") == "OWNER":
         raise ApiError(409, "OWNER_CANNOT_LEAVE", "앨범 소유자는 앨범을 나갈 수 없습니다.")
     if member.get("status") == "LEFT":
+        revoke_profile(album_id, user_id)  # finish any cleanup an earlier attempt left
         return 204, None
     try:
         # Access ends here: every album API re-reads this record (design section 19).
@@ -201,8 +203,9 @@ def leave_album(request):
     except ClientError as error:
         if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
             raise
-    # Uploaded photos stay in the album (design section 24 proposal). Face profile
-    # cleanup is added with face profiles in M3.
+    # Uploaded photos stay in the album (design section 24 proposal). The member's
+    # face profile for this album is revoked and its reference photo deleted (UC-12).
+    revoke_profile(album_id, user_id)
     return 204, None
 
 

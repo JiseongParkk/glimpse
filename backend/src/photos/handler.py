@@ -30,19 +30,17 @@ from common.http import (
     request_id_field,
     string_field,
 )
+from common.storage import (
+    FILE_SIGNATURES,
+    MAX_PHOTO_BYTES,
+    VIEW_URL_SECONDS,
+    VISIBLE_STATUSES,
+    presigned_get,
+)
 
 PHOTO_NAMESPACE = uuid.UUID("b3c2a9d4-1e7f-4a60-8d2b-5c9e0f6a7b81")
-MAX_PHOTO_BYTES = 5 * 1024 * 1024  # proposed app policy, design section 09
 FILE_NAME_MAX_LENGTH = 255
 UPLOAD_URL_SECONDS = 300
-VIEW_URL_SECONDS = 60
-FILE_SIGNATURES = {
-    "image/jpeg": b"\xff\xd8\xff",
-    "image/png": b"\x89PNG\r\n\x1a\n",
-}
-FILE_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png"}
-# UPLOADING is not confirmed yet; DELETING/DELETED are hidden (design section 18).
-VISIBLE_STATUSES = {"QUEUED", "PROCESSING", "READY", "NO_FACE", "FAILED"}
 IDEMPOTENT_FIELDS = ("uploaderId", "fileName", "mimeType", "byteSize", "expectedChecksumSha256")
 
 
@@ -77,13 +75,7 @@ def _byte_size_field(data: dict) -> int:
     return value
 
 
-def _presigned_get(photo: dict, download: bool = False) -> str:
-    params = {"Bucket": bucket_name(), "Key": photo["s3Key"], "VersionId": photo["versionId"]}
-    if download:
-        # The stored file name is user input, so the attachment name is built from the ID.
-        name = f"{photo['photoId']}{FILE_EXTENSIONS[photo['mimeType']]}"
-        params["ResponseContentDisposition"] = f'attachment; filename="{name}"'
-    return s3().generate_presigned_url("get_object", Params=params, ExpiresIn=VIEW_URL_SECONDS)
+_presigned_get = presigned_get
 
 
 def create_upload(request):
