@@ -93,6 +93,53 @@ class GlimpseApi(
         call("DELETE", "/albums/${segment(albumId)}/members/me")
     }
 
+    fun faceProfile(albumId: String): FaceProfile =
+        parseProfile(call("GET", "/albums/${segment(albumId)}/face-profile"))
+
+    /** Upload URL for the caller's own face reference photo (never shown to other members). */
+    fun requestReferenceUpload(albumId: String, file: PhotoFile): Pair<String, UploadTicket> {
+        val json = call(
+            "POST", "/albums/${segment(albumId)}/face-profile/uploads",
+            JSONObject().put("mimeType", file.mimeType).put("byteSize", file.bytes.size),
+        )
+        val headers = json.optJSONObject("requiredHeaders")
+        val referenceId = json.getString("referenceId")
+        return referenceId to UploadTicket(
+            photoId = referenceId,
+            uploadUrl = json.getString("uploadUrl"),
+            method = json.optString("method", "PUT"),
+            headers = headers?.keys()?.asSequence()?.associateWith { headers.getString(it) } ?: emptyMap(),
+        )
+    }
+
+    fun registerProfile(albumId: String, referenceId: String, consentVersion: String): FaceProfile =
+        parseProfile(
+            call(
+                "PUT", "/albums/${segment(albumId)}/face-profile",
+                JSONObject().put("referenceId", referenceId).put("consentVersion", consentVersion).put("accepted", true),
+            )
+        )
+
+    fun deleteProfile(albumId: String) {
+        call("DELETE", "/albums/${segment(albumId)}/face-profile")
+    }
+
+    fun search(albumId: String): SearchResult {
+        val json = call("POST", "/albums/${segment(albumId)}/searches", JSONObject())
+        val items = json.optJSONArray("items")
+        val photos = if (items == null) emptyList() else (0 until items.length()).map { index ->
+            val item = items.getJSONObject(index)
+            FoundPhoto(item.getString("photoId"), item.optDouble("similarity", 0.0), item.getString("displayUrl"))
+        }
+        return SearchResult(photos, json.optBoolean("truncated", false), json.optInt("pendingCount", 0))
+    }
+
+    private fun parseProfile(json: JSONObject) = FaceProfile(
+        status = json.optString("status", "NONE"),
+        consentedAt = json.optString("consentedAt").ifEmpty { null },
+        currentConsentVersion = json.optString("currentConsentVersion", FACE_CONSENT_VERSION),
+    )
+
     fun complete(albumId: String, photoId: String, requestId: String): String =
         call(
             "POST",

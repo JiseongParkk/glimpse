@@ -29,6 +29,16 @@ interface GlimpseRepository {
     suspend fun revokeInvite(albumId: String, inviteId: String): Unit = throw previewOnly()
     suspend fun acceptInvite(token: String): Album = throw previewOnly()
     suspend fun leaveAlbum(albumId: String): Unit = throw previewOnly()
+
+    // Face profile and search (M3).
+    suspend fun faceProfile(albumId: String): FaceProfile = throw previewOnly()
+
+    /** Upload the reference photo and register it with consent. Steps reuse [UploadStep]. */
+    suspend fun registerFace(albumId: String, file: PhotoFile, onStep: (UploadStep) -> Unit): FaceProfile =
+        throw previewOnly()
+
+    suspend fun deleteFace(albumId: String): Unit = throw previewOnly()
+    suspend fun searchMyPhotos(albumId: String): SearchResult = throw previewOnly()
 }
 
 private fun previewOnly() =
@@ -83,6 +93,21 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
     override suspend fun acceptInvite(token: String) = io { api.acceptInvite(token) }
 
     override suspend fun leaveAlbum(albumId: String) = io { api.leaveAlbum(albumId) }
+
+    override suspend fun faceProfile(albumId: String) = io { api.faceProfile(albumId) }
+
+    override suspend fun registerFace(albumId: String, file: PhotoFile, onStep: (UploadStep) -> Unit): FaceProfile {
+        onStep(UploadStep.REQUESTING)
+        val (referenceId, ticket) = io { api.requestReferenceUpload(albumId, file) }
+        onStep(UploadStep.UPLOADING)
+        io { api.putToStorage(ticket, file.bytes) }
+        onStep(UploadStep.CONFIRMING)
+        return io { api.registerProfile(albumId, referenceId, FACE_CONSENT_VERSION) }
+    }
+
+    override suspend fun deleteFace(albumId: String) = io { api.deleteProfile(albumId) }
+
+    override suspend fun searchMyPhotos(albumId: String) = io { api.search(albumId) }
 
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) {
         try {
