@@ -54,6 +54,34 @@ sam deploy --config-env learnerlab
 
 ## 동작 확인 (smoke test)
 
+### 자동 확인 스크립트
+
+[smoke_test.py](smoke_test.py)는 배포된 API에 두 계정으로 M1·M2 흐름 25개를 확인한다. 토큰 검사(401), 앨범 생성, 초대·참여, 업로드·확정·원본 체크섬, 5MB·형식 거절, 나가기 후 차단, 폐기한 링크 거절이 포함된다. Python 표준 라이브러리만 쓴다.
+
+메일을 보내지 않는 테스트 계정 두 개를 만든다(관리자 권한 필요). 비밀번호는 8자 이상, 소문자와 숫자를 포함한다.
+
+```powershell
+$Pool = "us-east-1_xxxx"
+foreach ($n in 'a','b') {
+  aws cognito-idp admin-create-user --user-pool-id $Pool --username "glimpse-smoke-$n@example.com" `
+    --user-attributes Name=email,Value="glimpse-smoke-$n@example.com" Name=email_verified,Value=true --message-action SUPPRESS
+  aws cognito-idp admin-set-user-password --user-pool-id $Pool --username "glimpse-smoke-$n@example.com" `
+    --password "<비밀번호>" --permanent
+}
+```
+
+계정 정보는 환경 변수로만 넘긴다. 사진은 5MB 이하 JPEG이면 된다.
+
+```powershell
+$env:GLIMPSE_SMOKE_A_EMAIL = "glimpse-smoke-a@example.com"; $env:GLIMPSE_SMOKE_A_PASSWORD = "<비밀번호>"
+$env:GLIMPSE_SMOKE_B_EMAIL = "glimpse-smoke-b@example.com"; $env:GLIMPSE_SMOKE_B_PASSWORD = "<비밀번호>"
+python infra\smoke_test.py --api $Api --region us-east-1 --client-id $Client --photo .\photo.jpg
+```
+
+실행할 때마다 A 소유의 앨범이 하나 남는다(앨범 삭제는 M4). 2026-11-21 Learner Lab 배포에서 25/25 통과했다.
+
+### 수동 확인
+
 PowerShell 예시다. `$Pool`, `$Client`, `$Api`는 배포 출력값으로 바꾼다.
 
 ```powershell
