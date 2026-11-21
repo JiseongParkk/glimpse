@@ -52,11 +52,20 @@ def s3():
     )
 
 
+@lru_cache(maxsize=None)
+def rekognition():
+    return boto3.client("rekognition")
+
+
+def collection_prefix() -> str:
+    return os.environ.get("COLLECTION_PREFIX", "glimpse-dev")
+
+
 def to_ddb(item: dict) -> dict:
     """Serialize a plain dict to the low-level DynamoDB format used by transactions."""
     return {key: _serializer.serialize(value) for key, value in item.items()}
 
 
 def reset() -> None:
-    for factory in (dynamodb_resource, table, dynamodb, s3):
+    for factory in (dynamodb_resource, table, dynamodb, s3, rekognition):
         factory.cache_clear()

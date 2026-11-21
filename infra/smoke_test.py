@@ -1,4 +1,8 @@
-"""End-to-end smoke test against a deployed Glimpse API (M1 upload + M2 sharing).
+"""End-to-end smoke test against a deployed Glimpse API (M1 upload, M2 sharing, M3 faces).
+
+Use a photo without people unless everyone pictured agreed to face analysis
+(design section 19). Such a photo exercises the worker (NO_FACE) and the
+single-face check (NO_FACE_FOUND) without any personal data.
 
 Uses only the Python standard library. Two confirmed Cognito users are needed;
 see infra/README.md ("Smoke test") for creating them without sending email.
@@ -19,6 +23,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import uuid
 from urllib import error, parse, request
 
@@ -152,6 +157,39 @@ def main():
     get_status, original = http("GET", download.get("downloadUrl", "")) if status == 200 else (status, b"")
     check("AT-08 downloaded original matches the upload (SHA-256)",
           get_status == 200 and hashlib.sha256(original).digest() == hashlib.sha256(photo).digest(), f"{get_status}")
+
+    # M3: the worker analyses the confirmed photo (SD-03). A photo without faces
+    # ends as NO_FACE, one with faces as READY; both stay visible in the album.
+    final = ""
+    for _ in range(30):
+        status, listing = a.call("GET", f"/albums/{album_id}/photos")
+        final = next((i.get("status") for i in listing.get("items", []) if i.get("photoId") == photo_id), "")
+        if final not in ("QUEUED", "PROCESSING"):
+            break
+        time.sleep(2)
+    check("M3 worker finished analysis (READY or NO_FACE)", final in ("READY", "NO_FACE"), f"status {final}")
+
+    # Face profile with the same photo: exactly one face → READY, otherwise refused (SD-04).
+    status, ref = b.call("POST", f"/albums/{album_id}/face-profile/uploads",
+                         {"mimeType": "image/jpeg", "byteSize": len(photo)})
+    check("M3 reference upload URL (201)", status == 201 and "referenceId" in ref, f"{status}")
+    put_status, _ = http("PUT", ref.get("uploadUrl", ""), ref.get("requiredHeaders", {}), photo)
+    status, profile = b.call("GET", f"/albums/{album_id}/face-profile")
+    consent = profile.get("currentConsentVersion", "")
+    status, registered = b.call("PUT", f"/albums/{album_id}/face-profile",
+                                {"referenceId": ref.get("referenceId"), "consentVersion": consent, "accepted": True})
+    one_face = status == 200 and registered.get("status") == "READY"
+    refused = status == 400 and registered.get("code") in ("NO_FACE_FOUND", "MULTIPLE_FACES")
+    check("M3 profile is READY for one face or refused otherwise", put_status == 200 and (one_face or refused),
+          f"{status} {registered.get('code') or registered.get('status')}")
+    status, found = b.call("POST", f"/albums/{album_id}/searches", {})
+    if one_face:
+        check("M3 search answers with my photos (200)", status == 200 and "items" in found, f"{status}")
+    else:
+        check("M3 search without a profile asks for one (409)",
+              status == 409 and found.get("code") == "PROFILE_REQUIRED", f"{status} {found.get('code')}")
+    status, revoked = b.call("DELETE", f"/albums/{album_id}/face-profile")
+    check("M3 revoke answers REVOKED (202)", status == 202 and revoked.get("status") == "REVOKED", f"{status} {revoked}")
 
     status, big = b.call("POST", f"/albums/{album_id}/photos/uploads", {
         "fileName": "big.jpg", "mimeType": "image/jpeg", "byteSize": 5 * 1024 * 1024 + 1,

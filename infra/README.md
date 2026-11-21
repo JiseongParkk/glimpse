@@ -56,7 +56,7 @@ sam deploy --config-env learnerlab
 
 ### 자동 확인 스크립트
 
-[smoke_test.py](smoke_test.py)는 배포된 API에 두 계정으로 M1·M2 흐름 25개를 확인한다. 토큰 검사(401), 앨범 생성, 초대·참여, 업로드·확정·원본 체크섬, 5MB·형식 거절, 나가기 후 차단, 폐기한 링크 거절이 포함된다. Python 표준 라이브러리만 쓴다.
+[smoke_test.py](smoke_test.py)는 배포된 API에 두 계정으로 M1·M2·M3 흐름 30개를 확인한다. 토큰 검사(401), 앨범 생성, 초대·참여, 업로드·확정·원본 체크섬, Worker 분석 완료, 얼굴 등록 검사·검색·철회, 5MB·형식 거절, 나가기 후 차단, 폐기한 링크 거절이 포함된다. 사진은 사람이 없거나 촬영·분석에 동의한 사람만 나온 것을 쓴다. Python 표준 라이브러리만 쓴다.
 
 메일을 보내지 않는 테스트 계정 두 개를 만든다(관리자 권한 필요). 비밀번호는 8자 이상, 소문자와 숫자를 포함한다.
 
@@ -78,7 +78,7 @@ $env:GLIMPSE_SMOKE_B_EMAIL = "glimpse-smoke-b@example.com"; $env:GLIMPSE_SMOKE_B
 python infra\smoke_test.py --api $Api --region us-east-1 --client-id $Client --photo .\photo.jpg
 ```
 
-실행할 때마다 A 소유의 앨범이 하나 남는다(앨범 삭제는 M4). 2026-11-21 Learner Lab 배포에서 25/25 통과했다.
+실행할 때마다 A 소유의 앨범이 하나 남는다(앨범 삭제는 M4). 2026-11-21 Learner Lab 배포에서 M3 포함 30/30 통과했다(사람이 없는 사진: 분석 NO_FACE, 등록 NO_FACE_FOUND).
 
 ### 수동 확인
 
