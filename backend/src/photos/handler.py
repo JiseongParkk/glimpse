@@ -32,6 +32,7 @@ from common.http import (
     string_field,
 )
 from common.storage import (
+    FILE_EXTENSIONS,
     FILE_SIGNATURES,
     MAX_PHOTO_BYTES,
     VIEW_URL_SECONDS,
@@ -281,6 +282,10 @@ def download_photo(request):
     return 200, {
         "downloadUrl": _presigned_get(photo, download=True),
         "expiresAt": iso_after(VIEW_URL_SECONDS),
+        # Lets the app name the saved file and check it received the confirmed original (AT-08).
+        "fileName": f"glimpse-{photo_id}{FILE_EXTENSIONS[photo['mimeType']]}",
+        "mimeType": photo["mimeType"],
+        "checksumSha256": photo["expectedChecksumSha256"],
     }
 
 

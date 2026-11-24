@@ -103,6 +103,51 @@ def test_duplicate_messages_are_harmless(rekognition, queue):
     assert len([c for c in rekognition.calls if c[0] == "index_faces"]) == 1
 
 
+def test_dispatcher_dying_right_after_sending_loses_nothing(rekognition, queue, monkeypatch):
+    """AT-10: SQS got the message but DISPATCHED was never recorded."""
+    from dispatcher import handler as dispatcher_module
+
+    album_id = new_album()
+    photo_id, job_id = upload(album_id, face_jpeg("alice"))
+    real_table = dispatcher_module.table
+
+    class Crash(Exception):
+        pass
+
+    class DiesOnUpdate:
+        def __getattr__(self, name):
+            return getattr(real_table(), name)
+
+        def update_item(self, **kwargs):
+            raise Crash("process killed after send_message")
+
+    monkeypatch.setattr(dispatcher_module, "table", lambda: DiesOnUpdate())
+    with pytest.raises(Crash):
+        dispatcher(stream_insert(job_id), None)
+    monkeypatch.setattr(dispatcher_module, "table", real_table)
+    assert job_item(job_id)["status"] == "PENDING"
+
+    assert dispatcher({"task": "sweepJobs"}, None)["sent"] == 1  # the next minute sends it again
+    records = receive(queue)
+    assert len(records) == 2
+    assert worker({"Records": records}, None) == {"batchItemFailures": []}
+    assert photo_item(album_id, photo_id)["status"] == "READY"
+    assert len([c for c in rekognition.calls if c[0] == "index_faces"]) == 1
+
+
+def test_worker_dying_mid_job_is_picked_up_after_the_lease(rekognition, queue):
+    """AT-10: the worker took the lease and then vanished (timeout, crash)."""
+    album_id = new_album()
+    photo_id, job_id = upload(album_id, face_jpeg("alice"))
+    set_job(job_id, status="RUNNING", attemptCount=1, leaseToken="gone", leaseUntil=int(now().timestamp()) + 300)
+    assert dispatcher({"task": "sweepJobs"}, None)["sent"] == 0  # lease still held
+    set_job(job_id, leaseUntil=int(now().timestamp()) - 61)
+    assert dispatcher({"task": "sweepJobs"}, None)["sent"] == 1
+    assert worker({"Records": receive(queue)}, None) == {"batchItemFailures": []}
+    assert photo_item(album_id, photo_id)["status"] == "READY"
+    assert job_item(job_id)["status"] == "SUCCEEDED"
+
+
 def test_temporary_failure_is_reported_to_sqs_for_redelivery(rekognition, queue):
     album_id = new_album()
     photo_id, job_id = upload(album_id, face_jpeg("alice"))

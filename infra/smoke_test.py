@@ -13,7 +13,10 @@ see infra/README.md ("Smoke test") for creating them without sending email.
 Credentials come from the environment, never from arguments or logs:
     GLIMPSE_SMOKE_A_EMAIL, GLIMPSE_SMOKE_A_PASSWORD, GLIMPSE_SMOKE_B_EMAIL, GLIMPSE_SMOKE_B_PASSWORD
 
-The test creates one album owned by A and leaves it in place (album deletion comes in M4).
+The test creates one album owned by A and deletes it at the end. With
+--verify-cleanup (needs boto3 and AWS credentials for the account) it also
+waits for the worker and checks on the server that nothing of the album is
+left: Collection, every S3 version, records, and that every Job succeeded (AT-12).
 Presigned URLs, tokens and passwords are never printed.
 """
 
@@ -86,12 +89,57 @@ class Client:
         return status, as_json(raw)
 
 
+def verify_cleanup(stack, region, album_id, wait_seconds=180):
+    """AT-12 on the real account: after the worker finishes, nothing of the album remains."""
+    import boto3  # only this optional check needs the SDK
+    from boto3.dynamodb.conditions import Attr, Key
+
+    session = boto3.Session(region_name=region)
+    stacks = session.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
+    outputs = {o["OutputKey"]: o["OutputValue"] for o in stacks["Outputs"]}
+    stage = {p["ParameterKey"]: p.get("ParameterValue") for p in stacks["Parameters"]}.get("Stage", "dev")
+    table = session.resource("dynamodb").Table(outputs["TableName"])
+    pk = f"ALBUM#{album_id}"
+
+    deadline = time.time() + wait_seconds
+    meta = {}
+    while time.time() < deadline:
+        meta = table.get_item(Key={"PK": pk, "SK": "META"}, ConsistentRead=True).get("Item", {})
+        if meta.get("status") == "DELETED":
+            break
+        time.sleep(5)
+    check("AT-12 worker finished: album is DELETED", meta.get("status") == "DELETED", f"status {meta.get('status')}")
+
+    rest = table.query(KeyConditionExpression=Key("PK").eq(pk), ConsistentRead=True)["Items"]
+    check("AT-12 no photo, member, face or profile records remain",
+          [i["SK"] for i in rest] == ["META"], f"{[i['SK'] for i in rest]}")
+    s3 = session.client("s3")
+    versions = 0
+    for prefix in (f"originals/{album_id}/", f"references/{album_id}/"):
+        listing = s3.list_object_versions(Bucket=outputs["PhotoBucketName"], Prefix=prefix)
+        versions += len(listing.get("Versions", [])) + len(listing.get("DeleteMarkers", []))
+    check("AT-12 every S3 version and delete marker is gone", versions == 0, f"{versions} left")
+    found = session.client("rekognition").list_collections()["CollectionIds"]
+    check("AT-12 Rekognition Collection is gone", f"glimpse-{stage}-{album_id}" not in found)
+    invites = table.scan(FilterExpression=Attr("PK").begins_with("INVITE#") & Attr("albumId").eq(album_id))["Items"]
+    check("AT-12 invites are gone", not invites, f"{len(invites)} left")
+    jobs = table.scan(FilterExpression=Attr("PK").begins_with("JOB#") & Attr("albumId").eq(album_id))["Items"]
+    unfinished = sorted(f"{j['type']}:{j['status']}" for j in jobs if j["status"] != "SUCCEEDED")
+    check("AT-10 every Job of the album SUCCEEDED", jobs and not unfinished, f"{unfinished}")
+    dlq = session.client("sqs").get_queue_attributes(QueueUrl=outputs["JobDeadLetterQueueUrl"],
+                                                     AttributeNames=["ApproximateNumberOfMessages"])
+    count = int(dlq["Attributes"]["ApproximateNumberOfMessages"])
+    check("AT-10 dead-letter queue is empty", count == 0, f"{count} messages")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--api", required=True)
     parser.add_argument("--region", required=True)
     parser.add_argument("--client-id", required=True)
     parser.add_argument("--photo", required=True, help="JPEG under 5MB")
+    parser.add_argument("--verify-cleanup", metavar="STACK",
+                        help="stack name; check server-side cleanup after the album is deleted (AT-12)")
     args = parser.parse_args()
 
     env = {k: os.environ.get(k) for k in (
@@ -234,6 +282,9 @@ def main():
     status, albums = a.call("GET", "/albums?limit=100")
     listed = [item.get("albumId") for item in albums.get("items", [])]
     check("M4 deleted album leaves the album list", album_id not in listed, f"{status}")
+
+    if args.verify_cleanup:
+        verify_cleanup(args.verify_cleanup, args.region, album_id)
 
     failed = [name for name, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed. album={album_id}")

@@ -46,7 +46,7 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 | `POST /albums/{a}/photos/uploads` | `{fileName,mimeType,byteSize,checksumSha256,requestId}` → 201 `{photoId,uploadUrl,method,requiredHeaders,expiresAt}` |
 | `POST /albums/{a}/photos/{p}/complete` | `{requestId}` → 202 `{photoId,status:"QUEUED"}` |
 | `GET /albums/{a}/photos` | `?limit&nextToken` → 200 `{items:[{photoId,status,createdAt,displayUrl,uploadedByMe}], nextToken}` |
-| `GET /albums/{a}/photos/{p}/download` | → 200 `{downloadUrl,expiresAt}` |
+| `GET /albums/{a}/photos/{p}/download` | → 200 `{downloadUrl,expiresAt,fileName,mimeType,checksumSha256}`. 앱은 받은 파일의 SHA-256을 `checksumSha256`(확정한 버전)과 비교한 뒤 저장한다 |
 | `DELETE /albums/{a}/photos/{p}` | 올린 사람 또는 소유자 → 202 `{photoId,status:"DELETING"}`. 목록·다운로드·검색에서 즉시 사라짐. 그 외 멤버는 403 `FORBIDDEN` |
 | `POST /albums/{a}/face-profile/uploads` | `{mimeType,byteSize}` → 201 `{referenceId,uploadUrl,method,requiredHeaders,expiresAt}`. 본인 전용 경로 |
 | `PUT /albums/{a}/face-profile` | `{referenceId,consentVersion,accepted:true}` → 200 `{status:"READY",consentVersion,consentedAt}`. 얼굴 0개 `NO_FACE_FOUND`, 여러 개 `MULTIPLE_FACES`(400), 동의 버전이 다르면 409 `CONSENT_OUTDATED` |

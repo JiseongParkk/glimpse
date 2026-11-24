@@ -31,6 +31,17 @@ def test_same_request_id_with_different_title_conflicts(aws):
     assert body["code"] == "IDEMPOTENCY_CONFLICT"
 
 
+def test_user_id_in_body_is_ignored(aws):
+    """AT-01: identity comes from the token only, never from the request body."""
+    status, body = call(handler, "POST /albums", user=USER_A,
+                        body={"title": "주입 시도", "requestId": "req-album-inject1",
+                              "userId": USER_B, "ownerId": USER_B})
+    assert status == 202
+    assert call(handler, "GET /albums", user=USER_A)[1]["items"][0]["role"] == "OWNER"
+    assert call(handler, "GET /albums", user=USER_B)[1]["items"] == []
+    assert call(handler, "GET /albums/{albumId}", user=USER_B, path={"albumId": body["albumId"]})[0] == 404
+
+
 def test_rejects_invalid_title_and_request_id(aws):
     assert create(title="   ")[0] == 400
     assert create(title="가" * 51)[0] == 400

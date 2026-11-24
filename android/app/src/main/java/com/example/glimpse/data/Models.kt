@@ -10,6 +10,12 @@ data class AlbumPhoto(
     val uploadedByMe: Boolean = false,
 )
 
+/** Where to fetch an original and what it must be: the confirmed version's checksum (AT-08). */
+data class DownloadTicket(val url: String, val fileName: String, val mimeType: String, val checksumSha256: String)
+
+/** An original that arrived intact and is ready to be written where the user chose. */
+class DownloadedPhoto(val fileName: String, val mimeType: String, val bytes: ByteArray)
+
 data class UploadTicket(val photoId: String, val uploadUrl: String, val method: String, val headers: Map<String, String>)
 
 enum class UploadStep { REQUESTING, UPLOADING, CONFIRMING }
