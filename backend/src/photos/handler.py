@@ -292,11 +292,12 @@ def delete_photo(request):
     _, member = require_member(album_id, user_id)
     photo = _get_photo(album_id, photo_id)
     is_uploader = bool(photo) and photo.get("uploaderId") == user_id
+    can_delete = is_uploader or member.get("role") == "OWNER"
+    if photo and can_delete and photo["status"] in ("DELETING", "DELETED"):
+        return 202, {"photoId": photo_id, "status": "DELETING"}  # repeated request, same result
     if not photo or (photo.get("status") not in VISIBLE_STATUSES and not is_uploader):
         raise not_found()
-    if photo["status"] in ("DELETING", "DELETED"):
-        return 202, {"photoId": photo_id, "status": "DELETING"}  # repeated request, same result
-    if not is_uploader and member.get("role") != "OWNER":
+    if not can_delete:
         raise ApiError(403, "FORBIDDEN", "사진을 올린 사람이나 앨범 소유자만 삭제할 수 있습니다.")
 
     job = jobs.new_job(jobs.delete_photo_job_id(photo_id), jobs.DELETE_PHOTO, album_id,

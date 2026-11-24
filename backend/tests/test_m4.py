@@ -181,6 +181,14 @@ def test_only_uploader_or_owner_can_delete(rekognition, queue):
                 path={"albumId": album_id, "photoId": owner_photo})[1]["code"] == "FORBIDDEN"
     assert call(photos, DELETE_PHOTO, user=USER_A,
                 path={"albumId": album_id, "photoId": member_photo})[0] == 202
+    # The owner asking again for someone else's photo gets the same answer.
+    assert call(photos, DELETE_PHOTO, user=USER_A,
+                path={"albumId": album_id, "photoId": member_photo})[0] == 202
+    # Another member must not learn that a hidden photo exists.
+    user_c = "55555555-eeee-4eee-8eee-555555555555"
+    join(album_id, user_c)
+    assert call(photos, DELETE_PHOTO, user=user_c,
+                path={"albumId": album_id, "photoId": member_photo})[0] == 404
     outsider = "44444444-dddd-4ddd-8ddd-444444444444"
     assert call(photos, DELETE_PHOTO, user=outsider,
                 path={"albumId": album_id, "photoId": owner_photo})[0] == 404
