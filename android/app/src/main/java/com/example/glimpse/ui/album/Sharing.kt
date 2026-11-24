@@ -121,6 +121,7 @@ internal fun AlbumSettingsScreen(model: GlimpseViewModel, album: Album, onBack: 
     LaunchedEffect(album.id) { model.openSettings(album.id) }
     var confirmLeave by rememberSaveable { mutableStateOf(false) }
     var confirmRevoke by rememberSaveable { mutableStateOf(false) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val isOwner = album.role == "OWNER"
 
     Scaffold { insets ->
@@ -145,6 +146,17 @@ internal fun AlbumSettingsScreen(model: GlimpseViewModel, album: Album, onBack: 
                 }
                 if (isOwner) {
                     InviteSection(model, album, onRevoke = { confirmRevoke = true })
+                    Text(stringResource(R.string.delete_album), style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.delete_album_hint))
+                    val deleting = model.deleteAlbumState
+                    if (deleting == ActionState.Busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (deleting is ActionState.Failed) Text(deleting.message, color = MaterialTheme.colorScheme.error)
+                    OutlinedButton(
+                        onClick = { confirmDelete = true },
+                        enabled = deleting != ActionState.Busy,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(stringResource(R.string.delete_album)) }
                     Text(stringResource(R.string.owner_cannot_leave), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
@@ -174,6 +186,19 @@ internal fun AlbumSettingsScreen(model: GlimpseViewModel, album: Album, onBack: 
                 }
             },
             dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text(stringResource(R.string.delete_album_title, album.title)) },
+            text = { Text(stringResource(R.string.delete_album_message)) },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; model.deleteAlbum(album.id, onLeft) }) {
+                    Text(stringResource(R.string.delete_album), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.cancel)) } },
         )
     }
     if (confirmRevoke) {

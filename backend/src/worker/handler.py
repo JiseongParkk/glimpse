@@ -1,31 +1,42 @@
-"""Face indexing worker (design SD-03, UC-06, section 18).
+"""Job worker (design SD-03, SD-06, UC-06, UC-10, UC-12, section 18).
 
-Triggered by the DynamoDB stream when a Job record is inserted (M3). Delivery
-is at least once, so every step is guarded by the Job lease and the photo
-generation. M4 replaces the stream trigger with Outbox → SQS → DLQ.
+Receives {"jobId"} messages from the SQS job queue that the Dispatcher fills.
+Delivery is at least once, so every step is guarded by the Job lease and by
+the state of the photo, album or profile it works on.
 
-Direct invocation with {"reprocessPending": true} re-runs Jobs that are still
-PENDING, waiting for retry, or whose lease expired (manual recovery).
+Job types:
+  INDEX_PHOTO     index faces of a confirmed photo into the album Collection
+  DELETE_PHOTO    remove FaceMap, Rekognition faces and every S3 version of a photo
+  DELETE_ALBUM    remove the Collection, all objects, members, invites and records
+  REVOKE_PROFILE  finish deleting a revoked face reference photo
+
+A temporary failure is reported back to SQS, which delivers the message again
+after the visibility timeout; after MAX_ATTEMPTS the Job becomes DEAD and the
+message is left to fail once more so SQS moves it to the DLQ (alarm).
 """
 
 import json
 import logging
 import uuid
 
-from boto3.dynamodb.conditions import Attr
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
-from common import aws, keys
+from common import aws, jobs, keys
 from common.aws import dynamodb, table, table_name, to_ddb
-from common.faces import ensure_collection
+from common.faces import collection_id, ensure_collection, revoke_profile
 from common.http import iso, now
-from common.storage import MAX_PHOTO_BYTES, read_version
+from common.storage import MAX_PHOTO_BYTES, delete_all_versions, read_version
 
 logger = logging.getLogger("glimpse")
 
 LEASE_SECONDS = 120
-MAX_ATTEMPTS = 5
+MAX_ATTEMPTS = jobs.MAX_ATTEMPTS
+# The queue redelivers a failed message after its visibility timeout (360 s);
+# the Dispatcher only steps in if that message is lost.
+RETRY_SECONDS = 900
 MAX_FACES_PER_PHOTO = 20  # proposed app policy, design section 24
+TOMBSTONE_SECONDS = 7 * 24 * 60 * 60  # deleted photo/album records then expire via TTL
 # Rekognition rejects these images for good; retrying cannot help.
 PERMANENT_IMAGE_ERRORS = {
     "InvalidImageFormatException",
@@ -35,58 +46,39 @@ PERMANENT_IMAGE_ERRORS = {
 
 
 class RetryLater(Exception):
-    """A temporary failure; the Job is released and the event retried."""
+    """A temporary failure; the Job is released and the message retried."""
 
 
-def _log(event: str, **fields) -> None:
-    logger.info(json.dumps({"event": event, **fields}))
+def _log(event: str, level: int = logging.INFO, **fields) -> None:
+    logger.log(level, json.dumps({"event": event, **fields}))
 
 
 def handler(event, context):
-    if event.get("reprocessPending"):
-        results = {}
-        for job_id in _recoverable_job_ids():
-            try:
-                results[job_id] = process_job(job_id)
-            except RetryLater as error:
-                results[job_id] = f"retry: {error}"
-        return results
-    job_ids = [
-        record["dynamodb"]["Keys"]["PK"]["S"][len("JOB#"):]
-        for record in event.get("Records", [])
-        if record.get("eventName") == "INSERT"
-        and record.get("dynamodb", {}).get("Keys", {}).get("PK", {}).get("S", "").startswith("JOB#")
-    ]
-    # A RetryLater escapes so the stream delivers the record again.
-    return {job_id: process_job(job_id) for job_id in job_ids}
-
-
-def _recoverable_job_ids() -> list:
-    epoch = int(now().timestamp())
-    scan = {
-        "FilterExpression": Attr("PK").begins_with("JOB#")
-        & (Attr("status").is_in(["PENDING", "RETRY_WAIT"])
-           | (Attr("status").eq("RUNNING") & Attr("leaseUntil").lt(epoch))),
-        "ProjectionExpression": "jobId",
-    }
-    ids = []
-    while True:
-        page = table().scan(**scan)
-        ids += [item["jobId"] for item in page.get("Items", [])]
-        if "LastEvaluatedKey" not in page:
-            return ids
-        scan["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    failures = []
+    for record in event.get("Records", []):
+        try:
+            job_id = json.loads(record["body"])["jobId"]
+        except (KeyError, TypeError, ValueError):
+            _log("bad_message", logging.ERROR, messageId=record.get("messageId"))
+            continue  # nothing to retry; dropping it is the only safe choice
+        try:
+            if process_job(job_id) == "dead":
+                failures.append(record["messageId"])
+        except Exception:  # noqa: BLE001 - SQS redelivers, then the DLQ keeps it
+            failures.append(record["messageId"])
+    return {"batchItemFailures": [{"itemIdentifier": message_id} for message_id in failures]}
 
 
 def process_job(job_id: str) -> str:
-    job_key = {"PK": keys.job_pk(job_id), "SK": keys.META}
+    job_key = jobs.job_key(job_id)
     job = table().get_item(Key=job_key, ConsistentRead=True).get("Item")
     if not job:
         return "missing"
-    if job.get("status") in ("SUCCEEDED", "FAILED", "DEAD"):
+    if job.get("status") in jobs.FINISHED:
         # Duplicate delivery after completion: nothing to call again (section 18).
         return f"already {job['status']}"
-    if job.get("type") != "INDEX_PHOTO":
+    runner = RUNNERS.get(job.get("type"))
+    if not runner:
         return "unsupported"
 
     token = uuid.uuid4().hex
@@ -96,12 +88,12 @@ def process_job(job_id: str) -> str:
             Key=job_key,
             UpdateExpression="SET #s = :running, leaseToken = :token, leaseUntil = :until, startedAt = :at "
                              "ADD attemptCount :one",
-            ConditionExpression="#s IN (:pending, :retry) OR (#s = :running AND leaseUntil < :now)",
+            ConditionExpression="#s IN (:pending, :dispatched, :retry) OR (#s = :running AND leaseUntil < :now)",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={
-                ":running": "RUNNING", ":pending": "PENDING", ":retry": "RETRY_WAIT",
-                ":token": token, ":until": epoch + LEASE_SECONDS, ":now": epoch,
-                ":at": iso(now()), ":one": 1,
+                ":running": "RUNNING", ":pending": "PENDING", ":dispatched": "DISPATCHED",
+                ":retry": "RETRY_WAIT", ":token": token, ":until": epoch + LEASE_SECONDS,
+                ":now": epoch, ":at": iso(now()), ":one": 1,
             },
         )
     except ClientError as error:
@@ -111,35 +103,49 @@ def process_job(job_id: str) -> str:
     attempts = int(job.get("attemptCount", 0)) + 1
 
     try:
-        return _index_photo(job, token)
+        return runner(job, token)
     except Exception as error:  # noqa: BLE001 - every unexpected failure is retried, then DEAD
         reason = error.response["Error"]["Code"] if isinstance(error, ClientError) else type(error).__name__
         if isinstance(error, RetryLater):
             reason = str(error)
-        _log("index_retry", jobId=job_id, attempt=attempts, reason=reason)
+        _log("job_retry", jobId=job_id, type=job["type"], attempt=attempts, reason=reason)
         if attempts >= MAX_ATTEMPTS:
-            _fail(job, token, "DEAD", reason)
+            _log("job_dead", logging.ERROR, jobId=job_id, type=job["type"], reason=reason)
+            if job["type"] == jobs.INDEX_PHOTO:
+                _fail(job, token, "DEAD", reason)
+            else:
+                # Deletions stay hidden (DELETING/REVOKING) and are not reported as done.
+                _set_job(job_key, token, "DEAD", reason)
             return "dead"
-        _set_job(job_key, token, "RETRY_WAIT", reason)
+        _set_job(job_key, token, "RETRY_WAIT", reason, retry=True)
         raise RetryLater(reason) from error
 
 
-def _set_job(job_key: dict, token: str, status: str, reason: str = "") -> None:
+def _set_job(job_key: dict, token: str, status: str, reason: str = "", retry: bool = False) -> None:
+    values = {":status": status, ":reason": reason, ":at": iso(now()), ":token": token}
+    update = "SET #s = :status, lastError = :reason, finishedAt = :at"
+    if retry:
+        update += ", nextAttemptEpoch = :next"
+        values[":next"] = int(now().timestamp()) + RETRY_SECONDS
     table().update_item(
         Key=job_key,
-        UpdateExpression="SET #s = :status, lastError = :reason, finishedAt = :at REMOVE leaseToken, leaseUntil",
+        UpdateExpression=update + " REMOVE leaseToken, leaseUntil",
         ConditionExpression="leaseToken = :token",
         ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":status": status, ":reason": reason, ":at": iso(now()), ":token": token},
+        ExpressionAttributeValues=values,
     )
+
+
+def _succeed(job: dict, token: str, note: str = "") -> None:
+    _set_job(jobs.job_key(job["jobId"]), token, "SUCCEEDED", note)
 
 
 def _photo_key(job: dict) -> dict:
     return {"PK": keys.album_pk(job["albumId"]), "SK": keys.photo_sk(job["photoId"])}
 
 
-def _job_key(job: dict) -> dict:
-    return {"PK": keys.job_pk(job["jobId"]), "SK": keys.META}
+def _album_key(album_id: str) -> dict:
+    return {"PK": keys.album_pk(album_id), "SK": keys.META}
 
 
 def _fail(job: dict, token: str, job_status: str, reason: str) -> None:
@@ -157,28 +163,32 @@ def _fail(job: dict, token: str, job_status: str, reason: str) -> None:
     except ClientError as error:
         if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
             raise
-    _set_job(_job_key(job), token, job_status, reason)
+    _set_job(jobs.job_key(job["jobId"]), token, job_status, reason)
 
 
-def _delete_faces(collection: str, album_id: str, face_ids: list) -> None:
+def _delete_faces(collection, album_id: str, face_ids: list) -> None:
+    """Remove faces from the Collection (if any) and their FaceMap entries."""
     if not face_ids:
         return
-    for start in range(0, len(face_ids), 1000):
-        try:
-            aws.rekognition().delete_faces(CollectionId=collection, FaceIds=face_ids[start:start + 1000])
-        except ClientError as error:
-            if error.response["Error"]["Code"] != "ResourceNotFoundException":
-                raise
+    if collection:
+        for start in range(0, len(face_ids), 1000):
+            try:
+                aws.rekognition().delete_faces(CollectionId=collection, FaceIds=face_ids[start:start + 1000])
+            except ClientError as error:
+                if error.response["Error"]["Code"] != "ResourceNotFoundException":
+                    raise
     with table().batch_writer() as batch:
         for face_id in face_ids:
             batch.delete_item(Key={"PK": keys.album_pk(album_id), "SK": keys.face_sk(face_id)})
 
 
+# ---------- INDEX_PHOTO ----------
+
 def _index_photo(job: dict, token: str) -> str:
     album_id, photo_id, generation = job["albumId"], job["photoId"], int(job["generation"])
     album_pk = keys.album_pk(album_id)
     photo = table().get_item(Key=_photo_key(job), ConsistentRead=True).get("Item")
-    album = table().get_item(Key={"PK": album_pk, "SK": keys.META}, ConsistentRead=True).get("Item")
+    album = table().get_item(Key=_album_key(album_id), ConsistentRead=True).get("Item")
     stale = (
         not photo or not album or album.get("status") != "ACTIVE"
         or int(photo.get("generation", 0)) != generation
@@ -186,7 +196,7 @@ def _index_photo(job: dict, token: str) -> str:
     )
     if stale:
         # Deleted, replaced or already finished: never bring a photo back (AT-09).
-        _set_job(_job_key(job), token, "SUCCEEDED", "stale")
+        _succeed(job, token, "stale")
         return "stale"
 
     try:
@@ -199,7 +209,7 @@ def _index_photo(job: dict, token: str) -> str:
         )
     except ClientError as error:
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            _set_job(_job_key(job), token, "SUCCEEDED", "stale")
+            _succeed(job, token, "stale")
             return "stale"
         raise
 
@@ -231,7 +241,7 @@ def _index_photo(job: dict, token: str) -> str:
     unindexed = len(response.get("UnindexedFaces", []))
     # Record the faces first, so a crash below can be cleaned up on retry.
     table().update_item(
-        Key=_job_key(job),
+        Key=jobs.job_key(job["jobId"]),
         UpdateExpression="SET indexedFaceIds = :ids",
         ConditionExpression="leaseToken = :token",
         ExpressionAttributeValues={":ids": face_ids, ":token": token},
@@ -262,13 +272,15 @@ def _index_photo(job: dict, token: str) -> str:
             }},
             {"Update": {
                 "TableName": table_name(),
-                "Key": to_ddb({"PK": album_pk, "SK": keys.META}),
+                "Key": to_ddb(_album_key(album_id)),
                 "UpdateExpression": "SET indexRevision = if_not_exists(indexRevision, :zero) + :one",
-                "ExpressionAttributeValues": to_ddb({":zero": 0, ":one": 1}),
+                "ConditionExpression": "#s = :active",
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": to_ddb({":zero": 0, ":one": 1, ":active": "ACTIVE"}),
             }},
             {"Update": {
                 "TableName": table_name(),
-                "Key": to_ddb(_job_key(job)),
+                "Key": to_ddb(jobs.job_key(job["jobId"])),
                 "UpdateExpression": "SET #s = :done, finishedAt = :at REMOVE leaseToken, leaseUntil",
                 "ConditionExpression": "leaseToken = :token",
                 "ExpressionAttributeNames": {"#s": "status"},
@@ -278,9 +290,158 @@ def _index_photo(job: dict, token: str) -> str:
     except ClientError as error:
         if error.response["Error"]["Code"] != "TransactionCanceledException":
             raise
-        # The photo changed while we worked (for example deleted): undo our index entries.
+        # The photo or album changed while we worked (for example deleted): undo our index entries.
         _delete_faces(collection, album_id, face_ids)
-        _set_job(_job_key(job), token, "SUCCEEDED", "superseded")
+        _succeed(job, token, "superseded")
         return "superseded"
     _log("indexed", jobId=job["jobId"], status=status, faces=len(face_ids), unindexed=unindexed)
     return status
+
+
+# ---------- DELETE_PHOTO (UC-10) ----------
+
+def _photo_face_ids(album_id: str, photo_id: str) -> list:
+    query = {
+        "KeyConditionExpression": Key("PK").eq(keys.album_pk(album_id)) & Key("SK").begins_with(keys.FACE_PREFIX),
+        "FilterExpression": Attr("photoId").eq(photo_id),
+        "ProjectionExpression": "faceId",
+    }
+    face_ids = []
+    while True:
+        page = table().query(**query)
+        face_ids += [item["faceId"] for item in page.get("Items", [])]
+        if "LastEvaluatedKey" not in page:
+            return face_ids
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _delete_photo(job: dict, token: str) -> str:
+    album_id, photo_id = job["albumId"], job["photoId"]
+    photo = table().get_item(Key=_photo_key(job), ConsistentRead=True).get("Item")
+    if not photo or photo.get("status") == "DELETED":
+        _succeed(job, token, "gone")
+        return "gone"
+    if photo.get("status") != "DELETING":
+        _succeed(job, token, "stale")
+        return "stale"
+    album = table().get_item(Key=_album_key(album_id), ConsistentRead=True).get("Item") or {}
+
+    face_ids = set(_photo_face_ids(album_id, photo_id))
+    # Faces an interrupted indexing attempt recorded but never mapped (SD-03 note).
+    index_job_id = f"index-photo-{photo_id}-{int(photo.get('generation', 1))}"
+    index_job = table().get_item(Key=jobs.job_key(index_job_id), ConsistentRead=True).get("Item") or {}
+    face_ids.update(index_job.get("indexedFaceIds") or [])
+    _delete_faces(album.get("collectionId"), album_id, sorted(face_ids))
+
+    delete_all_versions(photo["s3Key"], exact=True)
+
+    deleted_at = now()
+    table().update_item(
+        Key=_photo_key(job),
+        UpdateExpression="SET #s = :deleted, deletedAt = :at, #ttl = :ttl REMOVE versionId, etag",
+        ConditionExpression="#s = :deleting",
+        ExpressionAttributeNames={"#s": "status", "#ttl": "ttl"},
+        ExpressionAttributeValues={":deleted": "DELETED", ":deleting": "DELETING", ":at": iso(deleted_at),
+                                   ":ttl": int(deleted_at.timestamp()) + TOMBSTONE_SECONDS},
+    )
+    if album:
+        table().update_item(
+            Key=_album_key(album_id),
+            UpdateExpression="SET indexRevision = if_not_exists(indexRevision, :zero) + :one",
+            ExpressionAttributeValues={":zero": 0, ":one": 1},
+        )
+    _succeed(job, token)
+    _log("photo_deleted", jobId=job["jobId"], faces=len(face_ids))
+    return "DELETED"
+
+
+# ---------- DELETE_ALBUM (UC-12) ----------
+
+def _delete_keys(item_keys: list) -> None:
+    with table().batch_writer() as batch:
+        for key in item_keys:
+            batch.delete_item(Key=key)
+
+
+def _album_record_keys(album_id: str) -> list:
+    query = {
+        "KeyConditionExpression": Key("PK").eq(keys.album_pk(album_id)),
+        "ProjectionExpression": "PK, SK",
+    }
+    found = []
+    while True:
+        page = table().query(**query)
+        found += [{"PK": item["PK"], "SK": item["SK"]} for item in page.get("Items", []) if item["SK"] != keys.META]
+        if "LastEvaluatedKey" not in page:
+            return found
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _album_invite_keys(album_id: str) -> list:
+    # Invites are keyed by token hash; a scan is acceptable for this dev-sized table.
+    scan = {
+        "FilterExpression": Attr("PK").begins_with("INVITE#") & Attr("albumId").eq(album_id),
+        "ProjectionExpression": "PK, SK",
+    }
+    found = []
+    while True:
+        page = table().scan(**scan)
+        found += [{"PK": item["PK"], "SK": item["SK"]} for item in page.get("Items", [])]
+        if "LastEvaluatedKey" not in page:
+            return found
+        scan["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _delete_album(job: dict, token: str) -> str:
+    album_id = job["albumId"]
+    album = table().get_item(Key=_album_key(album_id), ConsistentRead=True).get("Item")
+    if not album or album.get("status") == "DELETED":
+        _succeed(job, token, "gone")
+        return "gone"
+    if album.get("status") != "DELETING":
+        _succeed(job, token, "stale")
+        return "stale"
+
+    # Done only when the Collection and every S3 version are gone (design section 18).
+    for collection in {album.get("collectionId"), collection_id(album_id)} - {None}:
+        try:
+            aws.rekognition().delete_collection(CollectionId=collection)
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ResourceNotFoundException":
+                raise
+    delete_all_versions(keys.album_originals_prefix(album_id))
+    delete_all_versions(keys.album_references_prefix(album_id))
+    _delete_keys(_album_invite_keys(album_id))
+    # Photos, FaceMap, profiles and memberships (which also leave every member's album list).
+    _delete_keys(_album_record_keys(album_id))
+
+    deleted_at = now()
+    table().update_item(
+        Key=_album_key(album_id),
+        UpdateExpression="SET #s = :deleted, deletedAt = :at, #ttl = :ttl REMOVE collectionId",
+        ConditionExpression="#s = :deleting",
+        ExpressionAttributeNames={"#s": "status", "#ttl": "ttl"},
+        ExpressionAttributeValues={":deleted": "DELETED", ":deleting": "DELETING", ":at": iso(deleted_at),
+                                   ":ttl": int(deleted_at.timestamp()) + TOMBSTONE_SECONDS},
+    )
+    _succeed(job, token)
+    _log("album_deleted", jobId=job["jobId"])
+    return "DELETED"
+
+
+# ---------- REVOKE_PROFILE (UC-11) ----------
+
+def _revoke_profile(job: dict, token: str) -> str:
+    status = revoke_profile(job["albumId"], job["userId"])
+    if status == "REVOKING":
+        raise RetryLater("ReferenceCleanupFailed")
+    _succeed(job, token)
+    return status
+
+
+RUNNERS = {
+    jobs.INDEX_PHOTO: _index_photo,
+    jobs.DELETE_PHOTO: _delete_photo,
+    jobs.DELETE_ALBUM: _delete_album,
+    jobs.REVOKE_PROFILE: _revoke_profile,
+}

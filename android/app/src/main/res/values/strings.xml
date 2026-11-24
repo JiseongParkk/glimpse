@@ -87,7 +87,15 @@
     <string name="revoke_confirm_title">초대 링크를 폐기할까요?</string>
     <string name="revoke_confirm_message">폐기하면 이 링크로는 더 이상 참여할 수 없어요. 이미 참여한 사람은 그대로 남아요.</string>
     <string name="invite_revoked">링크를 폐기했어요. 이 링크로는 더 이상 참여할 수 없어요.</string>
-    <string name="owner_cannot_leave">앨범을 만든 사람은 앨범을 나갈 수 없어요. 앨범 삭제는 다음 단계에서 추가돼요.</string>
+    <string name="owner_cannot_leave">앨범을 만든 사람은 앨범을 나갈 수 없어요. 더 쓰지 않을 앨범은 삭제해 주세요.</string>
+    <string name="delete_album">앨범 삭제</string>
+    <string name="delete_album_hint">앨범을 삭제하면 모든 참여자가 바로 볼 수 없게 되고, 사진·얼굴 등록·초대 링크가 서버에서 모두 지워져요.</string>
+    <string name="delete_album_title">\"%1$s\" 앨범을 삭제할까요?</string>
+    <string name="delete_album_message">삭제한 앨범과 사진은 되돌릴 수 없어요. 참여자 모두에게서 사라지고, 사진 원본과 얼굴 분석 결과도 함께 지워져요.</string>
+    <string name="delete_photo">사진 삭제</string>
+    <string name="delete_photo_title">이 사진을 삭제할까요?</string>
+    <string name="delete_photo_message">앨범에서 바로 사라지고, 원본과 얼굴 분석 결과도 서버에서 지워져요. 이미 내려받은 사본까지 지울 수는 없어요.</string>
+    <string name="close">닫기</string>
     <string name="leave_album">앨범 나가기</string>
     <string name="leave_album_hint">나가면 이 앨범의 사진을 더 이상 볼 수 없어요. 내가 올린 사진은 앨범에 남아요.</string>
     <string name="leave_confirm_title">앨범을 나갈까요?</string>
@@ -140,7 +148,7 @@
     <string name="upload_requesting">업로드를 준비하는 중이에요.</string>
     <string name="upload_sending">사진을 올리는 중이에요.</string>
     <string name="upload_confirming">저장을 확정하는 중이에요.</string>
-    <string name="upload_done">앨범에 올렸어요. 얼굴 분석은 다음 단계에서 연결돼요.</string>
+    <string name="upload_done">앨범에 올렸어요. 잠시 뒤 얼굴 분석이 끝나면 \'내 사진\'에서 찾을 수 있어요.</string>
     <string name="back_to_album_action">앨범으로 돌아가기</string>
     <string name="upload_pick_another">다른 사진을 선택해 주세요.</string>
 </resources>

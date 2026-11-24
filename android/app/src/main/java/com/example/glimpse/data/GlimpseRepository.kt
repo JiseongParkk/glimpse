@@ -39,6 +39,10 @@ interface GlimpseRepository {
 
     suspend fun deleteFace(albumId: String): Unit = throw previewOnly()
     suspend fun searchMyPhotos(albumId: String): SearchResult = throw previewOnly()
+
+    // Deletion (M4).
+    suspend fun deletePhoto(albumId: String, photoId: String): Unit = throw previewOnly()
+    suspend fun deleteAlbum(albumId: String): Unit = throw previewOnly()
 }
 
 private fun previewOnly() =
@@ -109,6 +113,10 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
 
     override suspend fun searchMyPhotos(albumId: String) = io { api.search(albumId) }
 
+    override suspend fun deletePhoto(albumId: String, photoId: String) = io { api.deletePhoto(albumId, photoId) }
+
+    override suspend fun deleteAlbum(albumId: String) = io { api.deleteAlbum(albumId) }
+
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) {
         try {
             block()
@@ -143,6 +151,11 @@ class LocalPreviewRepository : GlimpseRepository {
     }
 
     override suspend fun photos(albumId: String): List<AlbumPhoto> = emptyList()
+
+    override suspend fun deleteAlbum(albumId: String) = synchronized(albums) {
+        albums.removeAll { it.id == albumId }
+        Unit
+    }
 
     override suspend fun upload(albumId: String, file: PhotoFile, requestId: String, onStep: (UploadStep) -> Unit) {
         throw GlimpseException("PREVIEW_MODE", "미리보기 모드에서는 사진을 올릴 수 없어요.", retryable = false)

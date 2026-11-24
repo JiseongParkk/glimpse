@@ -4,10 +4,10 @@ import logging
 
 from botocore.exceptions import ClientError
 
-from . import keys
-from . import aws
-from .aws import bucket_name, collection_prefix, s3, table
+from . import aws, jobs, keys
+from .aws import collection_prefix, table
 from .http import iso, now
+from .storage import delete_all_versions
 
 logger = logging.getLogger("glimpse")
 
@@ -45,16 +45,7 @@ def ensure_collection(album: dict) -> str:
 
 def delete_reference_objects(album_id: str, user_id: str) -> int:
     """Delete every version and delete marker under the user's reference prefix."""
-    prefix = keys.reference_prefix(album_id, user_id)
-    deleted = 0
-    paginator = s3().get_paginator("list_object_versions")
-    for page in paginator.paginate(Bucket=bucket_name(), Prefix=prefix):
-        entries = page.get("Versions", []) + page.get("DeleteMarkers", [])
-        targets = [{"Key": e["Key"], "VersionId": e["VersionId"]} for e in entries if e["Key"].startswith(prefix)]
-        if targets:
-            s3().delete_objects(Bucket=bucket_name(), Delete={"Objects": targets, "Quiet": True})
-            deleted += len(targets)
-    return deleted
+    return delete_all_versions(keys.reference_prefix(album_id, user_id))
 
 
 def revoke_profile(album_id: str, user_id: str) -> str:
@@ -80,6 +71,9 @@ def revoke_profile(album_id: str, user_id: str) -> str:
     except ClientError as error:
         logger.error('{"event":"reference_cleanup_failed","awsError":"%s"}',
                      error.response.get("Error", {}).get("Code", ""))
+        # Search stays blocked; the worker retries the cleanup (UC-11, AT-06).
+        jobs.enqueue(jobs.new_job(jobs.revoke_profile_job_id(album_id, user_id), jobs.REVOKE_PROFILE,
+                                  album_id, userId=user_id))
         return "REVOKING"
     table().update_item(
         Key=key,

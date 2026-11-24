@@ -3,8 +3,8 @@ Transform: AWS::Serverless-2016-10-31
 Description: >
   Glimpse backend (design v0.1): Cognito login, albums and invites (M1-M2),
   photo upload with confirmed S3 versions, face indexing worker, face profile
-  and search with one Rekognition Collection per album (M3). SQS/DLQ and
-  deletion cleanup come in M4.
+  and search with one Rekognition Collection per album (M3), Outbox delivery
+  through SQS with a DLQ, and photo/album deletion cleanup (M4).
 
 Parameters:
   Stage:
@@ -32,9 +32,16 @@ Parameters:
     Description: >
       Rekognition similarity cut-off for "my photos". 90/95/99 are candidates to
       tune with the consented test set (design section 21); not a probability.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Optional address that receives alarm emails (DLQ, worker errors, stuck
+      jobs). Leave empty to keep the alarms visible in CloudWatch only.
 
 Conditions:
   CreateRoles: !Equals [!Ref ExistingLambdaRole, ""]
+  NotifyByEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
 Globals:
   Function:
@@ -142,9 +149,28 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: ttl
         Enabled: true
-      # New Job records start the face worker (M3). M4 moves delivery to Outbox → SQS.
+      # New Job records (the Outbox) wake the Dispatcher, which sends them to SQS.
       StreamSpecification:
         StreamViewType: KEYS_ONLY
+
+  # ---------- Job queue (design sections 04, 18, 20) ----------
+  JobDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub glimpse-${Stage}-jobs-dlq
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub glimpse-${Stage}-jobs
+      VisibilityTimeout: 360 # 6 x worker timeout (60 s), batch size 1, no batching window
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobDeadLetterQueue.Arn
+        maxReceiveCount: 5
 
   PhotoBucket:
     Type: AWS::S3::Bucket
@@ -358,9 +384,65 @@ Resources:
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
+                  - dynamodb:Query
                   - dynamodb:Scan
                   - dynamodb:BatchWriteItem
                   - dynamodb:ConditionCheckItem
+                Resource: !GetAtt Table.Arn
+              - Sid: ConsumeJobQueue
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt JobQueue.Arn
+              - Sid: ReadAndDeletePhotos
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource:
+                  - !Sub ${PhotoBucket.Arn}/originals/*
+                  - !Sub ${PhotoBucket.Arn}/references/*
+              - Sid: ListVersionsForCleanup
+                Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt PhotoBucket.Arn
+              - Sid: AlbumCollections
+                Effect: Allow
+                Action:
+                  - rekognition:CreateCollection
+                  - rekognition:DeleteCollection
+                  - rekognition:IndexFaces
+                  - rekognition:DeleteFaces
+                Resource: !Sub arn:${AWS::Partition}:rekognition:${AWS::Region}:${AWS::AccountId}:collection/glimpse-${Stage}-*
+
+  DispatcherRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-dispatcher
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Scan
                 Resource: !GetAtt Table.Arn
               - Sid: ReadJobStream
                 Effect: Allow
@@ -370,19 +452,10 @@ Resources:
                   - dynamodb:GetShardIterator
                   - dynamodb:ListStreams
                 Resource: !GetAtt Table.StreamArn
-              - Sid: ReadOriginals
+              - Sid: SendJobs
                 Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:GetObjectVersion
-                Resource: !Sub ${PhotoBucket.Arn}/originals/*
-              - Sid: IndexIntoAlbumCollections
-                Effect: Allow
-                Action:
-                  - rekognition:CreateCollection
-                  - rekognition:IndexFaces
-                  - rekognition:DeleteFaces
-                Resource: !Sub arn:${AWS::Partition}:rekognition:${AWS::Region}:${AWS::AccountId}:collection/glimpse-${Stage}-*
+                Action: sqs:SendMessage
+                Resource: !GetAtt JobQueue.Arn
 
   # ---------- Functions ----------
   AlbumsFunction:
@@ -415,6 +488,12 @@ Resources:
           Properties:
             ApiId: !Ref HttpApi
             Method: GET
+            Path: /albums/{albumId}
+        DeleteAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
             Path: /albums/{albumId}
         CreateInvite:
           Type: HttpApi
@@ -476,6 +555,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: GET
             Path: /albums/{albumId}/photos/{photoId}/download
+        DeletePhoto:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}/photos/{photoId}
 
   FacesFunction:
     Type: AWS::Serverless::Function
@@ -526,26 +611,59 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: worker.handler.handler
-      Description: Indexes faces of confirmed photos into the album Collection
-      # BatchSize 1 per shard keeps Rekognition calls sequential per table shard.
+      Description: Runs queued Jobs - face indexing, photo/album deletion, profile cleanup
       # No reserved concurrency: Learner Lab accounts have too low a limit to reserve any.
+      # MaximumConcurrency on the queue keeps Rekognition calls modest instead.
       Timeout: 60 # design section 20
       Role: !If
         - CreateRoles
         - !GetAtt WorkerRole.Arn
         - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
       Events:
+        Jobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt JobQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 5
+
+  DispatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dispatcher.handler.handler
+      Description: Sends Outbox Jobs to SQS, re-sends lost ones, sweeps unconfirmed uploads
+      Timeout: 60
+      Role: !If
+        - CreateRoles
+        - !GetAtt DispatcherRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref JobQueue
+      Events:
         NewJobs:
           Type: DynamoDB
           Properties:
             Stream: !GetAtt Table.StreamArn
             StartingPosition: LATEST
-            BatchSize: 1
-            MaximumRetryAttempts: 5
+            BatchSize: 10
+            MaximumRetryAttempts: 3 # the one-minute sweep recovers anything missed
             BisectBatchOnFunctionError: true
             FilterCriteria:
               Filters:
                 - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"PK": {"S": [{"prefix": "JOB#"}]}}}}'
+        SweepJobs:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Input: '{"task": "sweepJobs"}'
+        SweepUploads:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 hour)
+            Input: '{"task": "sweepUploads"}'
 
   AlbumsLogGroup:
     Type: AWS::Logs::LogGroup
@@ -579,6 +697,97 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${WorkerFunction}
       RetentionInDays: 14
 
+  DispatcherLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${DispatcherFunction}
+      RetentionInDays: 14
+
+  # ---------- Alarms (design section 20) ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: NotifyByEmail
+    Properties:
+      TopicName: !Sub glimpse-${Stage}-alarms
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub glimpse-${Stage}-jobs-dlq-not-empty
+      AlarmDescription: A Job failed every attempt. See docs/operations.md "DLQ".
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  OldestJobAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub glimpse-${Stage}-jobs-delayed
+      AlarmDescription: The oldest queued Job has waited more than 15 minutes.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 900
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  WorkerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub glimpse-${Stage}-lambda-errors
+      AlarmDescription: Worker or Dispatcher invocations failed (timeouts or crashes).
+      Metrics:
+        - Id: total
+          Expression: worker + dispatcher
+          ReturnData: true
+        - Id: worker
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref WorkerFunction
+            Period: 300
+            Stat: Sum
+        - Id: dispatcher
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref DispatcherFunction
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
 Outputs:
   ApiUrl:
     Description: Base URL for the app (includes /v1)
@@ -591,6 +800,11 @@ Outputs:
     Value: !Ref Table
   PhotoBucketName:
     Value: !Ref PhotoBucket
-  WorkerFunctionName:
-    Description: Invoke with {"reprocessPending":true} to retry Jobs left pending
-    Value: !Ref WorkerFunction
+  JobQueueUrl:
+    Value: !Ref JobQueue
+  JobDeadLetterQueueUrl:
+    Description: Jobs that failed every attempt; see docs/operations.md
+    Value: !Ref JobDeadLetterQueue
+  DispatcherFunctionName:
+    Description: Invoke with {"task":"sweepJobs"} to re-send pending Jobs at once
+    Value: !Ref DispatcherFunction

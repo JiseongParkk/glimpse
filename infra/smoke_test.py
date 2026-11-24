@@ -214,6 +214,27 @@ def main():
     status, rejoin = b.call("POST", "/invitations/accept", {"token": token})
     check("AT-02 revoked link is refused (409)", status == 409 and rejoin.get("code") == "INVITE_REVOKED", f"{status} {rejoin.get('code')}")
 
+    # M4: photo deletion hides at once and the queue-driven worker finishes it (UC-10, AT-09).
+    status, _ = a.call("DELETE", f"/albums/{album_id}/photos/{photo_id}")
+    check("M4 owner deletes the photo (202 DELETING)", status == 202, f"got {status}")
+    status, listing = a.call("GET", f"/albums/{album_id}/photos")
+    ids = [item.get("photoId") for item in listing.get("items", [])]
+    check("M4 deleted photo leaves the list at once", photo_id not in ids, f"{status} {ids}")
+    status, _ = a.call("GET", f"/albums/{album_id}/photos/{photo_id}/download")
+    check("M4 deleted photo has no download URL (404)", status == 404, f"got {status}")
+    status, again = a.call("DELETE", f"/albums/{album_id}/photos/{photo_id}")
+    check("M4 deleting again gives the same answer (202)", status == 202, f"got {status}")
+
+    # M4: album deletion ends access for everyone, then cleans up (UC-12, AT-12).
+    status, deleting = a.call("DELETE", f"/albums/{album_id}")
+    check("M4 owner deletes the album (202 DELETING)",
+          status == 202 and deleting.get("status") == "DELETING", f"{status} {deleting}")
+    status, _ = a.call("GET", f"/albums/{album_id}")
+    check("M4 deleted album is not found (404)", status == 404, f"got {status}")
+    status, albums = a.call("GET", "/albums?limit=100")
+    listed = [item.get("albumId") for item in albums.get("items", [])]
+    check("M4 deleted album leaves the album list", album_id not in listed, f"{status}")
+
     failed = [name for name, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed. album={album_id}")
     return 1 if failed else 0

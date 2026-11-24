@@ -4,6 +4,7 @@ POST /albums/{albumId}/photos/uploads              -> presigned PUT URL
 POST /albums/{albumId}/photos/{photoId}/complete   -> verify, pin VersionId, QUEUED + Job
 GET  /albums/{albumId}/photos                      -> confirmed photos with display URLs
 GET  /albums/{albumId}/photos/{photoId}/download   -> short-lived URL for the pinned version
+DELETE /albums/{albumId}/photos/{photoId}          -> hide now, worker cleans up (uploader or owner)
 """
 
 import base64
@@ -14,7 +15,7 @@ import uuid
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from common import keys
+from common import jobs, keys
 from common.access import require_member
 from common.aws import bucket_name, dynamodb, s3, table, table_name, to_ddb
 from common.http import (
@@ -260,6 +261,7 @@ def list_photos(request):
             "status": photo["status"],
             "createdAt": photo["createdAt"],
             "displayUrl": _presigned_get(photo),
+            "uploadedByMe": photo.get("uploaderId") == user_id,
         }
         for photo in response.get("Items", [])
         if photo.get("status") in VISIBLE_STATUSES
@@ -282,9 +284,50 @@ def download_photo(request):
     }
 
 
+def delete_photo(request):
+    """Hide the photo at once, then let the worker remove faces and every version (UC-10)."""
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    photo_id = request.path_id("photoId")
+    _, member = require_member(album_id, user_id)
+    photo = _get_photo(album_id, photo_id)
+    is_uploader = bool(photo) and photo.get("uploaderId") == user_id
+    if not photo or (photo.get("status") not in VISIBLE_STATUSES and not is_uploader):
+        raise not_found()
+    if photo["status"] in ("DELETING", "DELETED"):
+        return 202, {"photoId": photo_id, "status": "DELETING"}  # repeated request, same result
+    if not is_uploader and member.get("role") != "OWNER":
+        raise ApiError(403, "FORBIDDEN", "사진을 올린 사람이나 앨범 소유자만 삭제할 수 있습니다.")
+
+    job = jobs.new_job(jobs.delete_photo_job_id(photo_id), jobs.DELETE_PHOTO, album_id,
+                       photoId=photo_id, requestedBy=user_id)
+    try:
+        dynamodb().transact_write_items(TransactItems=[
+            {"Update": {
+                "TableName": table_name(),
+                "Key": to_ddb(_photo_key(album_id, photo_id)),
+                "UpdateExpression": "SET #s = :deleting, deleteRequestedAt = :at, deletedBy = :user",
+                "ConditionExpression": "#s = :seen",
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": to_ddb({":deleting": "DELETING", ":seen": photo["status"],
+                                                     ":at": iso(now()), ":user": user_id}),
+            }},
+            jobs.put_in_transaction(job, table_name()),
+        ])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        current = _get_photo(album_id, photo_id)
+        if current and current["status"] in ("DELETING", "DELETED"):
+            return 202, {"photoId": photo_id, "status": "DELETING"}
+        raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
+    return 202, {"photoId": photo_id, "status": "DELETING"}
+
+
 handler = make_handler({
     "POST /albums/{albumId}/photos/uploads": create_upload,
     "POST /albums/{albumId}/photos/{photoId}/complete": complete_upload,
     "GET /albums/{albumId}/photos": list_photos,
     "GET /albums/{albumId}/photos/{photoId}/download": download_photo,
+    "DELETE /albums/{albumId}/photos/{photoId}": delete_photo,
 })

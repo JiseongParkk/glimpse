@@ -58,7 +58,13 @@ private sealed interface ThumbnailState {
 }
 
 @Composable
-fun RemoteThumbnail(photoId: String, url: String, contentDescription: String, modifier: Modifier = Modifier) {
+fun RemoteThumbnail(
+    photoId: String,
+    url: String,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop,
+) {
     val state by produceState<ThumbnailState>(
         ThumbnailCache.get(photoId)?.let { ThumbnailState.Ready(it) } ?: ThumbnailState.Loading,
         photoId,
@@ -89,7 +95,7 @@ fun RemoteThumbnail(photoId: String, url: String, contentDescription: String, mo
                 bitmap = current.bitmap.asImageBitmap(),
                 contentDescription = contentDescription,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
+                contentScale = contentScale,
             )
         }
     }

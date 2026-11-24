@@ -1,8 +1,8 @@
 """Album API (design section 08): create, list and detail here; invites,
 joining and leaving in albums/members.py.
 
-Albums become ACTIVE immediately. The Rekognition Collection and the
-PROVISIONING step are added with face search (M3); album deletion with cleanup in M4.
+Albums become ACTIVE immediately; the Rekognition Collection is created on the
+first face operation. Deleting an album marks it DELETING and queues a cleanup Job.
 """
 
 import uuid
@@ -11,7 +11,7 @@ from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 from albums import members
-from common import keys
+from common import jobs, keys
 from common.access import require_member
 from common.aws import dynamodb, dynamodb_resource, table, table_name, to_ddb
 from common.http import (
@@ -20,6 +20,7 @@ from common.http import (
     encode_cursor,
     iso,
     make_handler,
+    not_found,
     now,
     request_id_field,
     string_field,
@@ -115,8 +116,8 @@ def list_albums(request):
     items = []
     for membership in memberships:
         album = albums.get(membership["albumId"])
-        if not album or album.get("status") == "DELETED":
-            continue
+        if not album or album.get("status") in ("DELETING", "DELETED"):
+            continue  # a deleted album disappears from every member's list at once
         items.append({
             "albumId": album["albumId"],
             "title": album["title"],
@@ -154,9 +155,48 @@ def get_album(request):
     }
 
 
+def delete_album(request):
+    """Owner only. Access ends at once; the worker removes everything (UC-12, AT-12)."""
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    pk = keys.album_pk(album_id)
+    member = table().get_item(Key={"PK": pk, "SK": keys.member_sk(user_id)}, ConsistentRead=True).get("Item")
+    album = table().get_item(Key={"PK": pk, "SK": keys.META}, ConsistentRead=True).get("Item")
+    if not member or member.get("status") != "ACTIVE" or not album or album.get("status") == "DELETED":
+        raise not_found()
+    if member.get("role") != "OWNER":
+        raise ApiError(403, "FORBIDDEN", "앨범 소유자만 삭제할 수 있습니다.")
+    if album["status"] == "DELETING":
+        return 202, {"albumId": album_id, "status": "DELETING"}
+
+    job = jobs.new_job(jobs.delete_album_job_id(album_id), jobs.DELETE_ALBUM, album_id, requestedBy=user_id)
+    try:
+        dynamodb().transact_write_items(TransactItems=[
+            {"Update": {
+                "TableName": table_name(),
+                "Key": to_ddb({"PK": pk, "SK": keys.META}),
+                "UpdateExpression": "SET #s = :deleting, deleteRequestedAt = :at",
+                "ConditionExpression": "#s = :active AND ownerId = :user",
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": to_ddb({":deleting": "DELETING", ":active": "ACTIVE",
+                                                     ":user": user_id, ":at": iso(now())}),
+            }},
+            jobs.put_in_transaction(job, table_name()),
+        ])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        current = table().get_item(Key={"PK": pk, "SK": keys.META}, ConsistentRead=True).get("Item")
+        if current and current.get("status") in ("DELETING", "DELETED"):
+            return 202, {"albumId": album_id, "status": "DELETING"}
+        raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
+    return 202, {"albumId": album_id, "status": "DELETING"}
+
+
 handler = make_handler({
     "POST /albums": create_album,
     "GET /albums": list_albums,
     "GET /albums/{albumId}": get_album,
+    "DELETE /albums/{albumId}": delete_album,
     **members.ROUTES,
 })
