@@ -309,6 +309,7 @@ private fun AlbumDetailScreen(
                 if (tab == 1 && model.isRemote) {
                     MyPhotosTab(model, album, onManageFace)
                 } else {
+                    model.activity?.let { ActivityCard(it) }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.album_photos), style = MaterialTheme.typography.titleLarge,
                             modifier = Modifier.weight(1f))

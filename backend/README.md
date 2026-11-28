@@ -38,6 +38,7 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 | `POST /albums` | `{title, requestId}` → 202 `{albumId, status}` |
 | `GET /albums` | `?limit&nextToken` → 200 `{items:[{albumId,title,status,role}], nextToken}` |
 | `GET /albums/{a}` | → 200 `{albumId,title,status,role,memberCount}` |
+| `GET /albums/{a}/activity` | → 200 `{memberCount,sharedMemberCount,photoCount,analyzingCount,members:[{name,isMe,role,uploadCount,faceRegistered,appearanceCount,matching}]}`. 현재 멤버별 올린 사진 수와, **얼굴을 등록한 멤버만** 나온 사진 수. 등록하지 않은 멤버의 `appearanceCount`는 0이 아니라 null(세지 않음) |
 | `DELETE /albums/{a}` | 소유자만 → 202 `{albumId,status:"DELETING"}`. 모든 멤버의 접근이 즉시 끊기고 Worker가 전부 정리. 반복 호출해도 202, 멤버는 403 |
 | `POST /albums/{a}/invites` | 소유자만 → 201 `{inviteId,inviteUrl,expiresAt}`. 링크는 24시간 유효, 원문 토큰은 이 응답에만 있음 |
 | `DELETE /albums/{a}/invites/{inviteId}` | 소유자만 → 204. 반복 호출해도 204 |
@@ -83,6 +84,14 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 
 - **올린 사람:** Glimpse는 따로 프로필을 두지 않는다. 앨범을 만들거나 참여할 때 요청에 담긴 사용자 토큰으로 Cognito `GetUser`를 불러 로그인 이메일의 `@` 앞부분을 멤버십의 `displayName`에 저장한다([common/users.py](src/common/users.py)). 본문으로 이름을 정할 수 없어 다른 사람 이름을 쓸 수 없고, 이 호출에는 IAM 권한이 따로 필요 없다. 조회가 실패해도 생성·참여는 막지 않으며, 이름이 없는 멤버는 다음에 사진 목록을 열 때 한 번 채운다. 앨범을 나간 멤버의 이름도 남는다. 서로 초대한 멤버끼리만 보이는 값이다.
 - **다시 분석:** 일시 오류가 5번 반복돼 `FAILED`가 된 사진을 올린 사람이나 소유자가 다시 분석 대기로 돌린다. 사진 상태 변경과 새 Job(`index-photo-{p}-{세대}-retry-{n}`)을 한 트랜잭션으로 남겨 Dispatcher 스트림이 바로 보낸다. 같은 Job ID를 다시 쓰지 않는 이유는 스트림이 새 항목(INSERT)에만 반응하기 때문이다. 읽을 수 없는 이미지는 몇 번을 해도 같으므로 사진당 3번으로 제한한다.
+
+### 앨범 현황: 누가 안 올렸나, 누가 덜 나왔나
+
+친구들과 여행을 다녀온 뒤 생기는 두 가지 불편을 겨냥했다. 누가 아직 사진을 안 올렸는지 모르고, 사진을 찍어 준 사람은 정작 사진에 거의 없다. `activity`는 현재 멤버마다 올린 사진 수와, 얼굴을 등록한 멤버만 나온 사진 수를 돌려준다([albums/activity.py](src/albums/activity.py)).
+
+- 나온 사진 수는 검색과 같은 규칙으로 센다. 현재 참조 사진으로 만든 MATCH 중 `READY`이고 세대가 맞는 사진만, 사진당 한 번이다.
+- 등록하지 않은 멤버는 애초에 찾지 않으므로 세지 않는다(null). 앱은 "등록한 멤버 2명 이상, 분석 대기 사진 없음, 가장 적게 나온 사람이 가장 많이 나온 사람의 절반 미만"일 때만 "OO 님은 3장만 나왔어요"를 보여 준다.
+- 개수가 다른 멤버에게 보이므로 얼굴 등록 동의 문구(v2)에 "내가 몇 장에 나왔는지 개수는 앨범 멤버에게 보여요"를 넣었다.
 
 ### 작업 전달과 삭제 (M4)
 

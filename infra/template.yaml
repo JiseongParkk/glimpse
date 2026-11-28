@@ -503,6 +503,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: GET
             Path: /albums/{albumId}
+        AlbumActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/activity
         DeleteAlbum:
           Type: HttpApi
           Properties:

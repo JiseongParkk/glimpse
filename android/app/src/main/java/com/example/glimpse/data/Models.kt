@@ -24,6 +24,27 @@ enum class UploadStep { REQUESTING, UPLOADING, CONFIRMING }
 
 data class AlbumDetail(val album: Album, val memberCount: Int)
 
+/**
+ * One current member in the album activity. [appearanceCount] is null for members who did not
+ * register a face: they are never looked for, so there is no count (not zero).
+ */
+data class MemberActivity(
+    val name: String?,
+    val isMe: Boolean,
+    val uploadCount: Int,
+    val faceRegistered: Boolean,
+    val appearanceCount: Int?,
+    val matching: Boolean,
+)
+
+data class AlbumActivity(
+    val memberCount: Int,
+    val sharedMemberCount: Int,
+    val photoCount: Int,
+    val analyzingCount: Int,
+    val members: List<MemberActivity>,
+)
+
 data class Invite(val id: String, val url: String, val expiresAt: String)
 
 /** The consent text shown in the app; must match the server's current version (design section 19). */

@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumDetail
+import com.example.glimpse.data.AlbumActivity
 import com.example.glimpse.data.AlbumPhoto
 import com.example.glimpse.data.DownloadedPhoto
 import com.example.glimpse.data.FACE_CONSENT_VERSION
@@ -328,6 +329,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
                 (search as? Loadable.Ready)?.let { current ->
                     search = Loadable.Ready(current.value.copy(photos = current.value.photos.filter { it.id != photoId }))
                 }
+                if (photosAlbumId == albumId) loadActivity(albumId)
                 onDeleted()
                 ActionState.Idle
             } catch (error: GlimpseException) {
@@ -488,6 +490,8 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         repository.signOut()
         ThumbnailCache.clear()
         photosJob?.cancel()
+        activityJob?.cancel()
+        activity = null
         signedIn = repository.isSignedIn
         albums = Loadable.Loading
         photos = Loadable.Loading
@@ -555,6 +559,28 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
             } catch (error: GlimpseException) {
                 handle(error)
                 Loadable.Failed(error.message)
+            }
+        }
+        loadActivity(albumId)
+    }
+
+    // ----- Album activity: who shared, who is in the photos (refreshed with the photo list) -----
+
+    /** Null while there is nothing to show (preview mode, other album, or it failed: it is optional). */
+    var activity by mutableStateOf<AlbumActivity?>(null)
+        private set
+    private var activityJob: Job? = null
+
+    private fun loadActivity(albumId: String) {
+        activityJob?.cancel()
+        activity = null
+        if (!repository.isRemote) return
+        activityJob = viewModelScope.launch {
+            activity = try {
+                repository.albumActivity(albumId).takeIf { photosAlbumId == albumId }
+            } catch (error: GlimpseException) {
+                handle(error)
+                null
             }
         }
     }

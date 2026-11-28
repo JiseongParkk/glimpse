@@ -32,6 +32,22 @@ class PhotoDetailsApiTest {
     }
 
     @Test
+    fun albumActivityKeepsNotCountedApartFromZero() {
+        signIn()
+        transport.respond(200, """{"memberCount":3,"sharedMemberCount":2,"photoCount":10,"analyzingCount":1,"members":[
+            {"name":"alice","isMe":true,"role":"OWNER","uploadCount":6,"faceRegistered":true,"appearanceCount":0,"matching":false},
+            {"name":null,"isMe":false,"role":"MEMBER","uploadCount":4,"faceRegistered":false,"appearanceCount":null,"matching":false},
+            {"name":"carol","isMe":false,"role":"MEMBER","uploadCount":0,"faceRegistered":true,"appearanceCount":2,"matching":true}]}""")
+        val activity = api.albumActivity(albumId)
+        assertEquals("https://api.example.test/v1/albums/$albumId/activity", transport.requests.single().url)
+        assertEquals(listOf(3, 2, 10, 1), listOf(activity.memberCount, activity.sharedMemberCount, activity.photoCount, activity.analyzingCount))
+        assertEquals(0, activity.members[0].appearanceCount)  // counted, in no photo
+        assertNull(activity.members[1].appearanceCount)       // not counted at all
+        assertNull(activity.members[1].name)
+        assertEquals(true, activity.members[2].matching)
+    }
+
+    @Test
     fun retryAnalysisPostsToTheAnalysisPath() {
         signIn()
         transport.respond(202, """{"photoId":"p1","status":"QUEUED"}""")

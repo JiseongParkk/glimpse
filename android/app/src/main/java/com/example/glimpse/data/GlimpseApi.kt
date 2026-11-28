@@ -65,6 +65,31 @@ class GlimpseApi(
         return DownloadedPhoto(ticket.fileName, ticket.mimeType, response.body)
     }
 
+    /** Who shared photos and, for members who consented, how many photos they appear in. */
+    fun albumActivity(albumId: String): AlbumActivity {
+        val json = call("GET", "/albums/${segment(albumId)}/activity")
+        val rows = json.optJSONArray("members")
+        val members = (0 until (rows?.length() ?: 0)).map { index ->
+            val row = rows!!.getJSONObject(index)
+            MemberActivity(
+                name = if (row.isNull("name")) null else row.optString("name").ifBlank { null },
+                isMe = row.optBoolean("isMe", false),
+                uploadCount = row.optInt("uploadCount", 0),
+                faceRegistered = row.optBoolean("faceRegistered", false),
+                // isNull is also true when the key is missing.
+                appearanceCount = if (row.isNull("appearanceCount")) null else row.getInt("appearanceCount"),
+                matching = row.optBoolean("matching", false),
+            )
+        }
+        return AlbumActivity(
+            memberCount = json.optInt("memberCount", members.size),
+            sharedMemberCount = json.optInt("sharedMemberCount", 0),
+            photoCount = json.optInt("photoCount", 0),
+            analyzingCount = json.optInt("analyzingCount", 0),
+            members = members,
+        )
+    }
+
     /** Queues a photo whose analysis FAILED once more; returns the photo's new status. */
     fun retryAnalysis(albumId: String, photoId: String): String =
         call("POST", "/albums/${segment(albumId)}/photos/${segment(photoId)}/analysis", JSONObject())
