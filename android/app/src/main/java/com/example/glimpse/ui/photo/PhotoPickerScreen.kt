@@ -7,24 +7,26 @@ import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,7 +37,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -44,6 +50,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.glimpse.R
+import com.example.glimpse.ui.theme.Ink1
+import com.example.glimpse.ui.theme.Ink2
+import com.example.glimpse.ui.theme.Ink3
+import com.example.glimpse.ui.theme.Violet
+import com.example.glimpse.ui.theme.VioletContainer
+import com.example.glimpse.ui.theme.VioletDeep
+import com.example.glimpse.ui.theme.VioletLight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,8 +69,9 @@ private sealed interface PreviewState {
 }
 
 /**
- * Photo selection and preview. [selectedContent] is shown under a successfully
- * previewed photo; it receives the photo and a key that changes on every new pick.
+ * Photo selection and preview. [selectedContent] is shown above the primary
+ * action once a photo is previewed; it receives the photo and a key that
+ * changes on every new pick. Without it (preview mode) only the picker shows.
  */
 @Composable
 fun PhotoPickerScreen(
@@ -93,78 +107,203 @@ fun PhotoPickerScreen(
             selectionVersion += 1
         }
     }
+    val isLoading = preview == PreviewState.Loading
+    val currentUri = selectedUri
+    val isReady = preview is PreviewState.Ready
 
-    Scaffold(modifier = Modifier.fillMaxSize()) { insets ->
-        Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
-            Column(
-                modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth()
-                    .verticalScroll(rememberScrollState()).padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                if (onBack != null) {
-                    TextButton(onClick = onBack) { Text(stringResource(R.string.back_to_album)) }
-                }
-                Text(albumTitle ?: stringResource(R.string.app_name), style = MaterialTheme.typography.headlineLarge)
-                Text(
-                    stringResource(R.string.tagline),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(stringResource(R.string.preview_title), style = MaterialTheme.typography.titleLarge)
-                Text(stringResource(R.string.preview_description), style = MaterialTheme.typography.bodyMedium)
-
-                val shape = RoundedCornerShape(20.dp)
-                Box(
-                    modifier = Modifier.fillMaxWidth().height(320.dp).clip(shape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape),
-                    contentAlignment = Alignment.Center
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = Ink1,
+        bottomBar = {
+            Surface(color = Ink1) {
+                Column(
+                    modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 24.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    when (val state = preview) {
-                        PreviewState.Empty -> Text(
-                            stringResource(R.string.preview_empty), modifier = Modifier.padding(24.dp),
-                            textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        PreviewState.Loading -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(Modifier.size(32.dp))
-                            Spacer(Modifier.height(12.dp))
-                            Text(stringResource(R.string.preview_loading))
-                        }
-                        PreviewState.Failed -> Text(
-                            stringResource(R.string.preview_error), modifier = Modifier.padding(24.dp),
-                            textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.error
-                        )
-                        is PreviewState.Ready -> Image(
-                            bitmap = state.photo.bitmap.asImageBitmap(),
-                            contentDescription = stringResource(R.string.selected_photo_description),
-                            modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit
+                    if (selectedContent != null && currentUri != null && isReady) {
+                        selectedContent(Uri.parse(currentUri), "$currentUri#$selectionVersion")
+                    }
+                    PremiumButton(
+                        text = stringResource(if (currentUri == null) R.string.select_photo else R.string.select_another_photo),
+                        onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+                        enabled = !isLoading,
+                        primary = true,
+                    )
+                    if (currentUri != null) {
+                        PremiumButton(
+                            text = stringResource(R.string.clear_photo),
+                            onClick = { selectedUri = null },
+                            primary = false,
                         )
                     }
-                }
-                (preview as? PreviewState.Ready)?.photo?.displayName?.let { name ->
-                    Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Button(
-                    onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
-                    modifier = Modifier.fillMaxWidth(), enabled = preview != PreviewState.Loading
-                ) {
-                    Text(stringResource(if (selectedUri == null) R.string.select_photo else R.string.select_another_photo))
-                }
-                if (selectedUri != null) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { selectedUri = null }) {
-                            Text(stringResource(R.string.clear_photo))
-                        }
-                    }
-                }
-                val uri = selectedUri
-                if (selectedContent != null && uri != null && preview is PreviewState.Ready) {
-                    selectedContent(Uri.parse(uri), "$uri#$selectionVersion")
                 }
             }
         }
+    ) { insets ->
+        Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
+            Column(
+                modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                if (onBack != null) {
+                    TextButton(onClick = onBack) {
+                        Text(
+                            stringResource(R.string.back_to_album),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VioletLight
+                        )
+                    }
+                }
+
+                // Header: app name chip, large headline, quiet tagline.
+                if (albumTitle != null) {
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(Violet.copy(alpha = 0.16f))
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VioletLight
+                        )
+                    }
+                }
+                Text(
+                    albumTitle ?: stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    stringResource(R.string.tagline),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.preview_title), style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        stringResource(R.string.preview_description),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                PhotoFrame(preview)
+
+                (preview as? PreviewState.Ready)?.photo?.displayName?.let { name ->
+                    Text(
+                        name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 4:5 photo card with a soft drop shadow and a light top edge, like a lit glass plate. */
+@Composable
+private fun PhotoFrame(preview: PreviewState) {
+    val shape = RoundedCornerShape(28.dp)
+    Box(
+        modifier = Modifier.fillMaxWidth().aspectRatio(4f / 5f)
+            .shadow(24.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
+            .clip(shape)
+            .background(Ink2)
+            .border(
+                1.dp,
+                Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.14f), Ink3)),
+                shape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        when (preview) {
+            PreviewState.Empty -> Text(
+                stringResource(R.string.preview_empty),
+                modifier = Modifier.padding(32.dp),
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            PreviewState.Loading -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(Modifier.size(28.dp), color = Violet)
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    stringResource(R.string.preview_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            PreviewState.Failed -> Text(
+                stringResource(R.string.preview_error),
+                modifier = Modifier.padding(32.dp),
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error
+            )
+            is PreviewState.Ready -> Image(
+                bitmap = preview.photo.bitmap.asImageBitmap(),
+                contentDescription = stringResource(R.string.selected_photo_description),
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+        }
+    }
+}
+
+/**
+ * Pill button with depth.
+ * primary: violet gradient, colored glow beneath, and a white highlight on the top edge.
+ * secondary: glass surface with a hairline edge.
+ * Disabled buttons fade instead of disappearing so the layout stays still.
+ */
+@Composable
+private fun PremiumButton(
+    text: String,
+    onClick: () -> Unit,
+    primary: Boolean,
+    enabled: Boolean = true,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    val fill = if (primary) {
+        Brush.linearGradient(listOf(VioletLight, Violet, VioletDeep))
+    } else {
+        Brush.verticalGradient(listOf(Ink3, Ink2))
+    }
+    val edge = if (primary) {
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.Transparent))
+    } else {
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.10f), Color.Transparent))
+    }
+    Box(
+        modifier = Modifier.fillMaxWidth().height(48.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .shadow(
+                elevation = if (primary) 12.dp else 0.dp,
+                shape = shape,
+                ambientColor = VioletDeep,
+                spotColor = VioletDeep,
+            )
+            .clip(shape)
+            .background(fill)
+            .border(1.dp, edge, shape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (primary) Color.White else MaterialTheme.colorScheme.onSurface
+        )
     }
 }
