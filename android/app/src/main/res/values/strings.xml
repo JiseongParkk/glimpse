@@ -122,9 +122,9 @@
     <string name="delete_face_scope">삭제해도 다른 사람이 앨범에 올린 사진 속 내 얼굴 분석까지 지워지지는 않아요.</string>
     <string name="consent_title">얼굴 등록 안내와 동의</string>
     <string name="consent_purpose">· 목적: 이 앨범에서 내가 나온 사진을 찾는 데만 써요.</string>
-    <string name="consent_processing">· 처리: 등록한 사진의 얼굴 특징을 AWS Rekognition으로 앨범 사진의 얼굴과 비교해요. 등록 사진은 다른 멤버에게 보이지 않아요.</string>
+    <string name="consent_processing">· 처리: 등록한 사진을 AWS Rekognition으로 이 앨범 사진들과 비교해 내가 나온 사진만 기록해요. 등록 사진은 다른 멤버에게 보이지 않아요.</string>
     <string name="consent_retention">· 보관과 철회: 언제든 [등록한 얼굴 삭제]로 철회할 수 있고, 앨범을 나가면 자동으로 지워져요. 시연이 끝나면 모든 데이터를 삭제해요.</string>
-    <string name="consent_others">· 앨범에 올린 사진 속 얼굴은 검색을 위해 분석돼요. 사진에 나온 사람에게 미리 동의를 받아 주세요.</string>
+    <string name="consent_others">· 얼굴을 등록한 멤버만 찾아요. 등록하지 않은 사람의 얼굴은 사진마다 개수만 세고 따로 저장하지 않아요.</string>
     <string name="consent_agree">위 내용을 확인했고 동의해요</string>
     <string name="face_photo_hint">내 얼굴만 정면으로 잘 보이는 사진 한 장을 골라 주세요.</string>
     <string name="pick_face_photo">사진 고르기</string>
@@ -159,7 +159,7 @@
     <string name="upload_remove">빼기</string>
     <string name="upload_progress">%1$d장 중 %2$d장 올렸어요</string>
     <string name="upload_failed_count">%1$d장은 올리지 못했어요. 다시 시도하거나 목록에서 빼 주세요.</string>
-    <string name="upload_consent">사진에 나온 사람 모두 이 앨범에 공유하고 얼굴 분석하는 데 동의했어요.</string>
+    <string name="upload_consent">사진에 나온 사람 모두 이 앨범에 공유하는 데 동의했어요. 얼굴은 등록한 멤버만 찾아요.</string>
     <string name="upload_start">%1$d장 올리기</string>
     <string name="download_original">원본 저장</string>
     <string name="download_saved">원본을 기기에 저장했어요.</string>

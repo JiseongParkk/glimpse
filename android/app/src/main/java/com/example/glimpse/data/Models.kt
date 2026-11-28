@@ -25,7 +25,7 @@ data class AlbumDetail(val album: Album, val memberCount: Int)
 data class Invite(val id: String, val url: String, val expiresAt: String)
 
 /** The consent text shown in the app; must match the server's current version (design section 19). */
-const val FACE_CONSENT_VERSION = "glimpse-face-2026-11-v1"
+const val FACE_CONSENT_VERSION = "glimpse-face-2026-11-v2"
 
 /** status: NONE, READY, REVOKING or REVOKED. */
 data class FaceProfile(val status: String, val consentedAt: String?, val currentConsentVersion: String) {

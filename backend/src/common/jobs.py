@@ -19,6 +19,7 @@ INDEX_PHOTO = "INDEX_PHOTO"
 DELETE_PHOTO = "DELETE_PHOTO"
 DELETE_ALBUM = "DELETE_ALBUM"
 REVOKE_PROFILE = "REVOKE_PROFILE"
+MATCH_PROFILE = "MATCH_PROFILE"
 
 
 def job_key(job_id: str) -> dict:
@@ -74,3 +75,8 @@ def delete_album_job_id(album_id: str) -> str:
 
 def revoke_profile_job_id(album_id: str, user_id: str) -> str:
     return f"revoke-profile-{album_id}-{user_id}"
+
+
+def match_profile_job_id(reference_id: str) -> str:
+    # One per registered reference photo, so registering again starts a new match.
+    return f"match-profile-{reference_id}"

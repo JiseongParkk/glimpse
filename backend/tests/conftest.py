@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import sys
-import uuid
 from pathlib import Path
 
 import boto3
@@ -86,58 +85,43 @@ def _people(image_bytes: bytes) -> list:
 class FakeRekognition:
     """In-memory stand-in for the Rekognition calls Glimpse uses.
 
-    A face is a person label embedded in the image (see face_jpeg); searching
-    for a person returns every indexed face with the same label.
+    A face is a person label embedded in the image (see face_jpeg). CompareFaces
+    finds the source's person among the target's labels. Only the Collection
+    deletions remain, for albums analyzed before consent-only matching; there is
+    deliberately no IndexFaces or CreateCollection, so any call to them fails.
     """
 
     def __init__(self):
         from botocore.exceptions import ClientError
         self._error = ClientError
         self.collections = {}  # collection -> {face_id: (person, external_id)}
-        self.fail_next = []  # error codes to raise on the next index_faces calls
+        self.fail_next = []  # error codes to raise on the next analysis calls
         self.calls = []
 
     def _raise(self, code):
         raise self._error({"Error": {"Code": code, "Message": code}}, "Fake")
 
-    def create_collection(self, CollectionId):
-        self.calls.append(("create_collection", CollectionId))
-        if CollectionId in self.collections:
-            self._raise("ResourceAlreadyExistsException")
-        self.collections[CollectionId] = {}
-        return {"StatusCode": 200}
-
-    def index_faces(self, CollectionId, Image, ExternalImageId, MaxFaces, **_):
-        self.calls.append(("index_faces", CollectionId, ExternalImageId))
-        if self.fail_next:
-            self._raise(self.fail_next.pop(0))
-        if CollectionId not in self.collections:
-            self._raise("ResourceNotFoundException")
-        records = []
-        for person in _people(Image["Bytes"])[:MaxFaces]:
-            face_id = str(uuid.uuid4())
-            self.collections[CollectionId][face_id] = (person, ExternalImageId)
-            records.append({"Face": {"FaceId": face_id, "ExternalImageId": ExternalImageId}})
-        return {"FaceRecords": records, "UnindexedFaces": []}
-
     def detect_faces(self, Image, **_):
         self.calls.append(("detect_faces",))
+        if self.fail_next:
+            self._raise(self.fail_next.pop(0))
         return {"FaceDetails": [{"Confidence": 99.5} for _ in _people(Image["Bytes"])]}
 
-    def search_faces_by_image(self, CollectionId, Image, MaxFaces, FaceMatchThreshold):
-        self.calls.append(("search_faces_by_image", CollectionId))
-        if CollectionId not in self.collections:
-            self._raise("ResourceNotFoundException")
-        people = _people(Image["Bytes"])
-        if not people:
+    def compare_faces(self, SourceImage, TargetImage, SimilarityThreshold, **_):
+        """The source's person is found among the target's people; fewer people, higher score."""
+        source, target = _people(SourceImage["Bytes"]), _people(TargetImage["Bytes"])
+        self.calls.append(("compare_faces", source[0] if source else None, tuple(target)))
+        if self.fail_next:
+            self._raise(self.fail_next.pop(0))
+        if not source:
             self._raise("InvalidParameterException")
-        wanted = people[0]
-        matches = [
-            {"Similarity": 99.0 - index * 0.5, "Face": {"FaceId": face_id}}
-            for index, (face_id, (person, _)) in enumerate(self.collections[CollectionId].items())
-            if person == wanted
-        ]
-        return {"FaceMatches": matches[:MaxFaces]}
+        similarity = 99.0 - 0.5 * (len(target) - 1)
+        matches = [{"Similarity": similarity, "Face": {"Confidence": 99.0}}
+                   for person in target if person == source[0]]
+        unmatched = [{"Confidence": 99.0} for person in target if person != source[0]]
+        if similarity < SimilarityThreshold:
+            matches = []
+        return {"FaceMatches": matches, "UnmatchedFaces": unmatched}
 
     def delete_collection(self, CollectionId):
         self.calls.append(("delete_collection", CollectionId))
