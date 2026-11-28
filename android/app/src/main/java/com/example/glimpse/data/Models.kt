@@ -8,6 +8,8 @@ data class AlbumPhoto(
     val createdAt: String,
     val displayUrl: String,
     val uploadedByMe: Boolean = false,
+    /** The uploader's name in this album, or null when the server does not know it. */
+    val uploaderName: String? = null,
 )
 
 /** Where to fetch an original and what it must be: the confirmed version's checksum (AT-08). */

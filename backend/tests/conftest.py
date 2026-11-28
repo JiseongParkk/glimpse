@@ -34,10 +34,39 @@ def sha256_b64(content: bytes) -> str:
     return base64.b64encode(hashlib.sha256(content).digest()).decode("ascii")
 
 
+# call() sends "Bearer token-<userId>"; FakeCognito answers with these emails.
+EMAILS = {USER_A: "alice@example.com", USER_B: "bob@example.com"}
+
+
+class FakeCognito:
+    """GetUser with the caller's access token, as common/users.py uses it."""
+
+    def __init__(self):
+        from botocore.exceptions import ClientError
+        self._error = ClientError
+        self.calls = 0
+        self.down = False  # True: every call fails like an outage
+
+    def get_user(self, AccessToken):
+        self.calls += 1
+        user = AccessToken.removeprefix("token-")
+        if self.down or user not in EMAILS:
+            raise self._error({"Error": {"Code": "NotAuthorizedException", "Message": "x"}}, "GetUser")
+        return {"Username": user, "UserAttributes": [{"Name": "sub", "Value": user},
+                                                      {"Name": "email", "Value": EMAILS[user]}]}
+
+
 @pytest.fixture
-def aws():
+def cognito(aws):
+    return aws_clients.cognito()
+
+
+@pytest.fixture
+def aws(monkeypatch):
     with mock_aws():
         aws_clients.reset()
+        fake_cognito = FakeCognito()
+        monkeypatch.setattr(aws_clients, "cognito", lambda: fake_cognito)
         boto3.client("dynamodb").create_table(
             TableName=os.environ["TABLE_NAME"],
             BillingMode="PAY_PER_REQUEST",
@@ -147,10 +176,13 @@ def rekognition(aws, monkeypatch):
 def call(handler, route, user=USER_A, path=None, query=None, body=None):
     """Invoke a handler with an API Gateway HTTP API (payload v2) event."""
     context = {"requestId": "test-request"}
+    headers = {}
     if user is not None:
         context["authorizer"] = {"jwt": {"claims": {"sub": user}}}
+        headers["authorization"] = f"Bearer token-{user}"
     event = {
         "routeKey": route,
+        "headers": headers,
         "pathParameters": path,
         "queryStringParameters": query,
         "body": None if body is None else json.dumps(body),

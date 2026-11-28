@@ -50,6 +50,9 @@ import java.io.IOException
 internal fun PhotoViewerDialog(
     photo: AlbumPhoto,
     statusLabel: String,
+    canRetryAnalysis: Boolean,
+    retryState: ActionState,
+    onRetryAnalysis: () -> Unit,
     canDelete: Boolean,
     deleteState: ActionState,
     onDelete: () -> Unit,
@@ -82,7 +85,7 @@ internal fun PhotoViewerDialog(
 
     val mine = download.photoId == photo.id
     val saving = mine && download !is DownloadState.Saved && download !is DownloadState.Failed
-    val busy = deleteState == ActionState.Busy || saving
+    val busy = deleteState == ActionState.Busy || retryState == ActionState.Busy || saving
     Dialog(onDismissRequest = { if (!busy) onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(shape = RoundedCornerShape(24.dp), modifier = Modifier.widthIn(max = 600.dp).padding(16.dp)) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -93,11 +96,27 @@ internal fun PhotoViewerDialog(
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(16.dp)),
                     contentScale = ContentScale.Fit,
                 )
+                val uploader = when {
+                    photo.uploadedByMe -> stringResource(R.string.uploader_me)
+                    photo.uploaderName != null -> photo.uploaderName
+                    else -> stringResource(R.string.uploader_unknown)
+                }
+                Text(stringResource(R.string.photo_uploader, uploader), style = MaterialTheme.typography.bodyMedium)
                 Text(statusLabel, style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (deleteState is ActionState.Failed) {
                     Text(deleteState.message, color = MaterialTheme.colorScheme.error)
+                }
+                if (retryState is ActionState.Failed) {
+                    Text(retryState.message, color = MaterialTheme.colorScheme.error)
+                }
+                if (canRetryAnalysis && photo.status == "FAILED") {
+                    Text(stringResource(R.string.analysis_failed_hint), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedButton(onClick = onRetryAnalysis, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.retry_analysis))
+                    }
                 }
                 if (mine && download is DownloadState.Saved) {
                     Text(stringResource(R.string.download_saved), color = MaterialTheme.colorScheme.primary)

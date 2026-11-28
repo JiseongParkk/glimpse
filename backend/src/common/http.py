@@ -75,6 +75,13 @@ class Request:
             raise ApiError(401, "UNAUTHORIZED", "로그인이 필요합니다.")
         return sub
 
+    @property
+    def access_token(self):
+        """The caller's bearer token, already verified by the API Gateway JWT authorizer."""
+        headers = {key.lower(): value for key, value in (self.event.get("headers") or {}).items()}
+        value = headers.get("authorization") or ""
+        return value[7:].strip() if value[:7].lower() == "bearer " else None
+
     def path_id(self, name: str) -> str:
         value = (self.event.get("pathParameters") or {}).get(name)
         if not isinstance(value, str) or not ID_PATTERN.match(value):

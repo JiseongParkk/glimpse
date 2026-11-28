@@ -34,6 +34,7 @@ class GlimpseApi(
                 item.getString("createdAt"),
                 item.getString("displayUrl"),
                 item.optBoolean("uploadedByMe", false),
+                if (item.isNull("uploaderName")) null else item.optString("uploaderName").ifBlank { null },
             )
         }
     }
@@ -63,6 +64,11 @@ class GlimpseApi(
         }
         return DownloadedPhoto(ticket.fileName, ticket.mimeType, response.body)
     }
+
+    /** Queues a photo whose analysis FAILED once more; returns the photo's new status. */
+    fun retryAnalysis(albumId: String, photoId: String): String =
+        call("POST", "/albums/${segment(albumId)}/photos/${segment(photoId)}/analysis", JSONObject())
+            .optString("status", "QUEUED")
 
     /** Hides the photo at once; the server removes the file and face data afterwards (202). */
     fun deletePhoto(albumId: String, photoId: String) {

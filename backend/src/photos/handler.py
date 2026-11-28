@@ -5,6 +5,7 @@ POST /albums/{albumId}/photos/{photoId}/complete   -> verify, pin VersionId, QUE
 GET  /albums/{albumId}/photos                      -> confirmed photos with display URLs
 GET  /albums/{albumId}/photos/{photoId}/download   -> short-lived URL for the pinned version
 DELETE /albums/{albumId}/photos/{photoId}          -> hide now, worker cleans up (uploader or owner)
+POST /albums/{albumId}/photos/{photoId}/analysis   -> analyze a FAILED photo again (uploader or owner)
 """
 
 import base64
@@ -18,6 +19,7 @@ from botocore.exceptions import ClientError
 from common import jobs, keys
 from common.access import require_member
 from common.aws import bucket_name, dynamodb, s3, table, table_name, to_ddb
+from common.users import display_name
 from common.http import (
     ApiError,
     bad_request,
@@ -243,10 +245,37 @@ def complete_upload(request):
     return 202, {"photoId": photo_id, "status": "QUEUED"}
 
 
+def _member_names(album_id: str) -> dict:
+    """userId → displayName for everyone who was ever a member (people who left keep their name)."""
+    query = {"KeyConditionExpression": Key("PK").eq(keys.album_pk(album_id))
+             & Key("SK").begins_with(keys.MEMBER_PREFIX), "ConsistentRead": True}
+    names = {}
+    while True:
+        page = table().query(**query)
+        names.update({m["userId"]: m["displayName"] for m in page.get("Items", []) if m.get("displayName")})
+        if "LastEvaluatedKey" not in page:
+            return names
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _fill_own_name(request, album_id: str, member: dict) -> None:
+    """Members who joined before names were kept get one the first time they open the album."""
+    if member.get("displayName"):
+        return
+    name = display_name(request)
+    if name:
+        table().update_item(
+            Key={"PK": keys.album_pk(album_id), "SK": keys.member_sk(member["userId"])},
+            UpdateExpression="SET displayName = if_not_exists(displayName, :n)",
+            ExpressionAttributeValues={":n": name},
+        )
+
+
 def list_photos(request):
     user_id = request.user_id
     album_id = request.path_id("albumId")
-    require_member(album_id, user_id)
+    _, member = require_member(album_id, user_id)
+    _fill_own_name(request, album_id, member)
     pk = keys.album_pk(album_id)
     query = {
         "KeyConditionExpression": Key("PK").eq(pk) & Key("SK").begins_with(keys.PHOTO_PREFIX),
@@ -256,6 +285,7 @@ def list_photos(request):
     if token:
         query["ExclusiveStartKey"] = decode_cursor(token, {"PK": pk})
     response = table().query(**query)
+    names = _member_names(album_id)
     items = [
         {
             "photoId": photo["photoId"],
@@ -263,6 +293,8 @@ def list_photos(request):
             "createdAt": photo["createdAt"],
             "displayUrl": _presigned_get(photo),
             "uploadedByMe": photo.get("uploaderId") == user_id,
+            # None when the uploader's name is unknown (joined before names were kept).
+            "uploaderName": names.get(photo.get("uploaderId")),
         }
         for photo in response.get("Items", [])
         if photo.get("status") in VISIBLE_STATUSES
@@ -330,10 +362,67 @@ def delete_photo(request):
     return 202, {"photoId": photo_id, "status": "DELETING"}
 
 
+MAX_ANALYSIS_RETRIES = 3  # an image Rekognition cannot read will not get better by asking forever
+
+
+def retry_analysis(request):
+    """Queue a FAILED photo for analysis again (design section 16: retry only what failed)."""
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    photo_id = request.path_id("photoId")
+    _, member = require_member(album_id, user_id)
+    photo = _get_photo(album_id, photo_id)
+    if not photo or photo.get("status") not in VISIBLE_STATUSES:
+        raise not_found()
+    if photo.get("uploaderId") != user_id and member.get("role") != "OWNER":
+        raise ApiError(403, "FORBIDDEN", "사진을 올린 사람이나 앨범 소유자만 다시 분석할 수 있습니다.")
+    if photo["status"] in ("QUEUED", "PROCESSING"):
+        return 202, {"photoId": photo_id, "status": photo["status"]}  # already on its way
+    if photo["status"] != "FAILED":
+        raise ApiError(409, "NOT_FAILED", "분석에 실패한 사진만 다시 분석할 수 있습니다.")
+    retries = int(photo.get("analysisRetries", 0))
+    if retries >= MAX_ANALYSIS_RETRIES:
+        raise ApiError(409, "RETRY_LIMIT", "이 사진은 더 이상 분석할 수 없습니다. 다른 사진을 올려 주세요.")
+
+    generation = int(photo["generation"])
+    # A new Job ID (not the old one restarted) so the Dispatcher's stream picks it up at once.
+    job = jobs.new_job(f"index-photo-{photo_id}-{generation}-retry-{retries + 1}", jobs.INDEX_PHOTO, album_id,
+                       photoId=photo_id, generation=generation)
+    try:
+        dynamodb().transact_write_items(TransactItems=[
+            {"Update": {
+                "TableName": table_name(),
+                "Key": to_ddb(_photo_key(album_id, photo_id)),
+                "UpdateExpression": "SET #s = :queued, analysisRetries = :n REMOVE analysisError",
+                "ConditionExpression": "#s = :failed AND generation = :g",
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": to_ddb({":queued": "QUEUED", ":failed": "FAILED",
+                                                     ":n": retries + 1, ":g": generation}),
+            }},
+            jobs.put_in_transaction(job, table_name()),
+            {"ConditionCheck": {
+                "TableName": table_name(),
+                "Key": to_ddb({"PK": keys.album_pk(album_id), "SK": keys.META}),
+                "ConditionExpression": "#s = :active",
+                "ExpressionAttributeNames": {"#s": "status"},
+                "ExpressionAttributeValues": to_ddb({":active": "ACTIVE"}),
+            }},
+        ])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        current = _get_photo(album_id, photo_id) or {}
+        if current.get("status") in ("QUEUED", "PROCESSING"):
+            return 202, {"photoId": photo_id, "status": current["status"]}  # a parallel retry won
+        raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
+    return 202, {"photoId": photo_id, "status": "QUEUED"}
+
+
 handler = make_handler({
     "POST /albums/{albumId}/photos/uploads": create_upload,
     "POST /albums/{albumId}/photos/{photoId}/complete": complete_upload,
     "GET /albums/{albumId}/photos": list_photos,
     "GET /albums/{albumId}/photos/{photoId}/download": download_photo,
     "DELETE /albums/{albumId}/photos/{photoId}": delete_photo,
+    "POST /albums/{albumId}/photos/{photoId}/analysis": retry_analysis,
 })

@@ -45,7 +45,8 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 | `DELETE /albums/{a}/members/me` | → 204. 소유자는 409 `OWNER_CANNOT_LEAVE`. 올린 사진은 앨범에 남음 |
 | `POST /albums/{a}/photos/uploads` | `{fileName,mimeType,byteSize,checksumSha256,requestId}` → 201 `{photoId,uploadUrl,method,requiredHeaders,expiresAt}` |
 | `POST /albums/{a}/photos/{p}/complete` | `{requestId}` → 202 `{photoId,status:"QUEUED"}` |
-| `GET /albums/{a}/photos` | `?limit&nextToken` → 200 `{items:[{photoId,status,createdAt,displayUrl,uploadedByMe}], nextToken}` |
+| `GET /albums/{a}/photos` | `?limit&nextToken` → 200 `{items:[{photoId,status,createdAt,displayUrl,uploadedByMe,uploaderName}], nextToken}`. `uploaderName`은 올린 사람의 로그인 이메일 `@` 앞부분(모르면 null) |
+| `POST /albums/{a}/photos/{p}/analysis` | 올린 사람 또는 소유자, `FAILED` 사진만 → 202 `{photoId,status:"QUEUED"}`. 이미 대기·분석 중이면 같은 202, 그 외 상태는 409 `NOT_FAILED`, 사진당 3번까지(넘으면 409 `RETRY_LIMIT`), 다른 멤버는 403 |
 | `GET /albums/{a}/photos/{p}/download` | → 200 `{downloadUrl,expiresAt,fileName,mimeType,checksumSha256}`. 앱은 받은 파일의 SHA-256을 `checksumSha256`(확정한 버전)과 비교한 뒤 저장한다 |
 | `DELETE /albums/{a}/photos/{p}` | 올린 사람 또는 소유자 → 202 `{photoId,status:"DELETING"}`. 목록·다운로드·검색에서 즉시 사라짐. 그 외 멤버는 403 `FORBIDDEN` |
 | `POST /albums/{a}/face-profile/uploads` | `{mimeType,byteSize}` → 201 `{referenceId,uploadUrl,method,requiredHeaders,expiresAt}`. 본인 전용 경로 |
@@ -77,6 +78,11 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 - **철회·나가기:** 프로필을 `REVOKING`으로 바꿔 검색과 새 MATCH 기록을 먼저 막고, 그 멤버의 MATCH와 참조 사진의 모든 버전을 지운 뒤 `REVOKED`로 바꾼다. 실패하면 `REVOKING`을 유지하고 `REVOKE_PROFILE` Job으로 다시 시도한다.
 - **비용:** 사진 1장 분석은 `DetectFaces` 1회 + 등록한 멤버 수만큼 `CompareFaces`, 멤버 1명 등록은 앨범 사진 수만큼 `CompareFaces`다. 친구 모임 규모(멤버 10명 안팎, 사진 수백 장)를 가정했다. 그보다 커지면 등록 얼굴만 담는 Collection과 `SearchFacesByImage`로 바꾼다.
 - **이전 데이터:** 이 방식 전에 분석된 사진은 Collection·FaceMap(`FACE#`)이 남아 있을 수 있다. 사진·앨범 삭제가 함께 지우고, 그 사진은 검색에 나오지 않는다. 이전에 등록한 사람은 다시 등록해야 이미 있는 사진과 맞춰진다(동의 문구도 `glimpse-face-2026-11-v2`로 바뀌었다).
+
+### 올린 사람 표시와 다시 분석
+
+- **올린 사람:** Glimpse는 따로 프로필을 두지 않는다. 앨범을 만들거나 참여할 때 요청에 담긴 사용자 토큰으로 Cognito `GetUser`를 불러 로그인 이메일의 `@` 앞부분을 멤버십의 `displayName`에 저장한다([common/users.py](src/common/users.py)). 본문으로 이름을 정할 수 없어 다른 사람 이름을 쓸 수 없고, 이 호출에는 IAM 권한이 따로 필요 없다. 조회가 실패해도 생성·참여는 막지 않으며, 이름이 없는 멤버는 다음에 사진 목록을 열 때 한 번 채운다. 앨범을 나간 멤버의 이름도 남는다. 서로 초대한 멤버끼리만 보이는 값이다.
+- **다시 분석:** 일시 오류가 5번 반복돼 `FAILED`가 된 사진을 올린 사람이나 소유자가 다시 분석 대기로 돌린다. 사진 상태 변경과 새 Job(`index-photo-{p}-{세대}-retry-{n}`)을 한 트랜잭션으로 남겨 Dispatcher 스트림이 바로 보낸다. 같은 Job ID를 다시 쓰지 않는 이유는 스트림이 새 항목(INSERT)에만 반응하기 때문이다. 읽을 수 없는 이미지는 몇 번을 해도 같으므로 사진당 3번으로 제한한다.
 
 ### 작업 전달과 삭제 (M4)
 

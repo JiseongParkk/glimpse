@@ -575,6 +575,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: DELETE
             Path: /albums/{albumId}/photos/{photoId}
+        RetryAnalysis:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/{photoId}/analysis
 
   FacesFunction:
     Type: AWS::Serverless::Function

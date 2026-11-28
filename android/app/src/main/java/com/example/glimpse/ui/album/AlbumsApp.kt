@@ -332,6 +332,9 @@ private fun AlbumDetailScreen(
                         PhotoViewerDialog(
                             photo = opened,
                             statusLabel = photoStatusLabel(opened.status),
+                            canRetryAnalysis = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
+                            retryState = model.retryAnalysisState,
+                            onRetryAnalysis = { model.retryAnalysis(album.id, opened.id) },
                             canDelete = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
                             deleteState = model.deletePhotoState,
                             onDelete = { model.deletePhoto(album.id, opened.id) { openPhotoId = null } },

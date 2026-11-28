@@ -14,6 +14,7 @@ from albums import members
 from common import jobs, keys
 from common.access import require_member
 from common.aws import dynamodb, dynamodb_resource, table, table_name, to_ddb
+from common.users import display_name
 from common.http import (
     ApiError,
     decode_cursor,
@@ -61,6 +62,9 @@ def create_album(request):
         "GSI1PK": keys.user_gsi_pk(user_id),
         "GSI1SK": keys.album_gsi_sk(album_id),
     }
+    name = display_name(request)
+    if name:
+        owner["displayName"] = name
     try:
         dynamodb().transact_write_items(
             TransactItems=[

@@ -19,6 +19,7 @@ from common.access import require_member
 from common.aws import dynamodb, table, table_name, to_ddb
 from common.faces import revoke_profile
 from common.http import ApiError, iso, not_found, now, string_field
+from common.users import display_name
 
 INVITE_SECONDS = 24 * 60 * 60  # proposed default, design section 08
 INVITE_RECORD_DAYS = 7  # DynamoDB TTL removes expired invites after this; access never relies on TTL
@@ -135,6 +136,9 @@ def accept_invite(request):
         "GSI1PK": keys.user_gsi_pk(user_id),
         "GSI1SK": keys.album_gsi_sk(album_id),
     }
+    name = display_name(request)
+    if name:
+        member["displayName"] = name
     try:
         # The invite and album are re-checked inside the transaction, so a link
         # revoked or an album deleted after the reads above cannot admit anyone.

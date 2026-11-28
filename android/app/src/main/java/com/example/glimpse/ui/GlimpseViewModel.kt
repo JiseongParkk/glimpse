@@ -289,6 +289,30 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
 
     fun resetDeletePhoto() {
         if (deletePhotoState != ActionState.Busy) deletePhotoState = ActionState.Idle
+        if (retryAnalysisState != ActionState.Busy) retryAnalysisState = ActionState.Idle
+    }
+
+    var retryAnalysisState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    /** Queue a FAILED photo for analysis again; the grid shows "분석 대기" right away. */
+    fun retryAnalysis(albumId: String, photoId: String) {
+        if (retryAnalysisState == ActionState.Busy) return
+        retryAnalysisState = ActionState.Busy
+        viewModelScope.launch {
+            retryAnalysisState = try {
+                val status = repository.retryAnalysis(albumId, photoId)
+                (photos as? Loadable.Ready)?.let { current ->
+                    if (photosAlbumId == albumId) {
+                        photos = Loadable.Ready(current.value.map { if (it.id == photoId) it.copy(status = status) else it })
+                    }
+                }
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
     }
 
     /** The photo leaves the list at once; the server finishes removing it in the background. */
@@ -484,6 +508,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         search = null
         deleteAlbumState = ActionState.Idle
         deletePhotoState = ActionState.Idle
+        retryAnalysisState = ActionState.Idle
         download = DownloadState.Idle
         // A pending invite stays, so the next account to sign in can still accept it.
     }
