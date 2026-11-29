@@ -103,9 +103,7 @@ val LocalGlassRootSize = compositionLocalOf<State<Size>> { mutableStateOf(Size.Z
 
 /** Loads the mockup wallpaper PNG from res/drawable-nodpi. Returns null if it cannot be read. */
 private fun loadWallpaper(context: android.content.Context): ImageBitmap? = try {
-    context.resources.openRawResource(R.drawable.glimpse_wallpaper).use { stream ->
-        BitmapFactory.decodeStream(stream)?.asImageBitmap()
-    }
+    BitmapFactory.decodeResource(context.resources, R.drawable.glimpse_wallpaper)?.asImageBitmap()
 } catch (e: Exception) {
     null
 }
