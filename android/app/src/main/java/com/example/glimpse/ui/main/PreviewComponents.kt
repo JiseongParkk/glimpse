@@ -1,44 +1,58 @@
 package com.example.glimpse.ui.main
 
-import androidx.compose.foundation.*
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.glimpse.ui.theme.*
+import com.example.glimpse.ui.theme.TextPrimary
 
-/** Dark raised card: a soft shadow and a thin light edge give it depth. */
+/** Liquid glass card with 26dp corners. Nothing is opaque: the wallpaper shows through. */
 @Composable
 fun RaisedCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
-    val shape = RoundedCornerShape(20.dp)
     val tap = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
-    Box(
-        modifier
-            .shadow(14.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
-            .clip(shape)
-            .background(Ink2)
-            .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.12f), Ink3)), shape)
-            .then(tap)
-    ) {
+    GlassSurface(modifier.then(tap), radius = 20.dp) {
         content()
     }
 }
 
-/** Compact button (44dp high). Primary is the violet gradient; secondary is a dark raised pill. */
+/** Glass button in a pill shape. Mockup size: 34dp high, or 28dp when [compact]. */
 @Composable
 fun RaisedButton(
     text: String,
@@ -46,159 +60,232 @@ fun RaisedButton(
     modifier: Modifier = Modifier,
     primary: Boolean = true,
     enabled: Boolean = true,
+    compact: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(14.dp)
-    val fill = if (primary) Brush.linearGradient(listOf(VioletLight, Violet, VioletDeep)) else Brush.verticalGradient(listOf(Ink3, Ink2))
-    Box(
+    GlassSurface(
         modifier
-            .height(44.dp)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
-            .shadow(if (primary) 10.dp else 4.dp, shape, ambientColor = VioletDeep, spotColor = VioletDeep)
-            .clip(shape)
-            .background(fill)
-            .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.3f), Color.Transparent)), shape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 18.dp),
+            .height(if (compact) 28.dp else 34.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clickable(enabled = enabled, onClick = onClick),
+        radius = 12.dp,
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = MaterialTheme.typography.labelLarge, color = if (primary) TextPrimary else TextMuted)
+        Text(
+            text,
+            fontSize = if (compact) 11.5.sp else 12.5.sp,
+            fontWeight = if (primary) FontWeight.Bold else FontWeight.SemiBold,
+            color = TextPrimary,
+            modifier = Modifier.padding(horizontal = if (compact) 11.dp else 14.dp),
+        )
     }
 }
 
+/**
+ * Profile circle. With a photo it shows the photo. Without one it is a glass circle
+ * with the first letter of the name.
+ */
 @Composable
-fun Avatar(name: String, size: Int = 44, onClick: (() -> Unit)? = null) {
+fun Avatar(name: String, size: Int = 34, photo: ImageBitmap? = null, onClick: (() -> Unit)? = null) {
     val tap = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
-    Box(
-        Modifier
-            .size(size.dp)
-            .shadow(8.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
-            .clip(CircleShape)
-            .background(Brush.linearGradient(listOf(VioletLight, VioletDeep)))
-            .then(tap),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(name.take(1), color = TextPrimary, fontWeight = FontWeight.Medium, fontSize = (size * 0.42f).sp)
-    }
-}
-
-@Composable
-fun PhotoTile(photo: DemoPhoto, modifier: Modifier = Modifier) {
-    Box(
-        modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Brush.linearGradient(listOf(photo.color, photo.color.copy(alpha = 0.4f), Ink1))),
-        contentAlignment = Alignment.BottomStart,
-    ) {
-        Text(photo.label, style = MaterialTheme.typography.labelSmall, color = TextPrimary,
-            modifier = Modifier.padding(8.dp))
-    }
-}
-
-/** Five photos stacked and tilted slightly, like prints on a table. */
-@Composable
-fun AlbumStack(photos: List<DemoPhoto>) {
-    val angles = listOf(-9f, 6f, -4f, 8f, -6f)
-    Box(Modifier.width(118.dp).height(92.dp)) {
-        photos.take(5).forEachIndexed { i, photo ->
-            PhotoTile(
-                photo,
-                Modifier
-                    .offset(x = (i * 13).dp, y = if (i % 2 == 0) 4.dp else 0.dp)
-                    .size(64.dp, 84.dp)
-                    .graphicsLayer { rotationZ = angles[i] }
-                    .shadow(8.dp, RoundedCornerShape(14.dp), ambientColor = Color.Black, spotColor = Color.Black),
+    if (photo != null) {
+        Image(
+            bitmap = photo,
+            contentDescription = "프로필 사진",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(size.dp).clip(CircleShape).then(tap),
+        )
+    } else {
+        GlassSurface(
+            Modifier.size(size.dp).then(tap),
+            radius = 999.dp,
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                name.take(1),
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = (size * 0.38f).sp,
             )
         }
     }
 }
 
-/** Donut chart with a darker ring underneath to look raised. */
+/** A photo slot shown as a square glass box (photos are shown as empty glass in preview). */
 @Composable
-fun DonutChart(parts: List<Pair<Int, Color>>, centerTop: String, centerBottom: String) {
-    val total = parts.sumOf { it.first }.coerceAtLeast(1)
-    Box(Modifier.size(180.dp), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
-            val stroke = 26.dp.toPx()
-            val inset = stroke / 2 + 10.dp.toPx()
-            val arcSize = Size(size.width - inset * 2, size.height - inset * 2)
+fun PhotoTile(photo: DemoPhoto, modifier: Modifier = Modifier) {
+    GlassSurface(modifier, radius = 14.dp) {}
+}
+
+/** Three glass photo boxes stacked and tilted slightly, like the album cover in the mockup. */
+@Composable
+fun AlbumStack(photos: List<DemoPhoto>) {
+    val angles = listOf(-8f, 4f, -2f)
+    Box(Modifier.width(96.dp).height(70.dp)) {
+        repeat(3) { i ->
+            GlassSurface(
+                Modifier
+                    .offset(x = (i * 22).dp, y = (6 + if (i % 2 == 0) 0 else 2).dp)
+                    .size(46.dp, 56.dp)
+                    .graphicsLayer { rotationZ = angles[i] },
+                radius = 12.dp,
+            ) {}
+        }
+    }
+}
+
+/**
+ * Rounded donut chart drawn as a glass tube with round ends and a faint track.
+ * It always shows, even with no photos.
+ */
+@Composable
+fun DonutChart(
+    parts: List<Pair<Int, Color>>,
+    centerTop: String,
+    centerBottom: String,
+    size: Dp = 104.dp,
+) {
+    val total = parts.sumOf { it.first }
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(size)) {
+            val stroke = 13.dp.toPx()
+            val inset = stroke / 2 + 4.dp.toPx()
+            val arc = Size(this.size.width - inset * 2, this.size.height - inset * 2)
             val topLeft = Offset(inset, inset)
             drawArc(
-                color = Color.Black.copy(alpha = 0.5f), startAngle = 0f, sweepAngle = 360f, useCenter = false,
-                topLeft = topLeft + Offset(0f, 10.dp.toPx()), size = arcSize, style = Stroke(width = stroke),
+                color = Color.White.copy(alpha = 0.10f), startAngle = -90f, sweepAngle = 360f, useCenter = false,
+                topLeft = topLeft, size = arc, style = Stroke(width = stroke),
             )
-            if (parts.sumOf { it.first } == 0) {
-                // No photos yet: show an empty track so the chart still appears.
-                drawArc(
-                    color = Ink3, startAngle = 0f, sweepAngle = 360f, useCenter = false,
-                    topLeft = topLeft, size = arcSize, style = Stroke(width = stroke),
-                )
-            }
+            if (total == 0) return@Canvas
             var start = -90f
             parts.forEach { (value, color) ->
                 val sweep = 360f * value / total
-                if (sweep > 2f) {
+                if (sweep > 6f) {
                     drawArc(
-                        color = color, startAngle = start, sweepAngle = sweep - 2f, useCenter = false,
-                        topLeft = topLeft, size = arcSize, style = Stroke(width = stroke),
+                        color = color, startAngle = start + 3f, sweepAngle = sweep - 6f, useCenter = false,
+                        topLeft = topLeft, size = arc, style = Stroke(width = stroke, cap = StrokeCap.Round),
                     )
                 }
                 start += sweep
             }
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(centerTop, style = MaterialTheme.typography.titleLarge)
-            Text(centerBottom, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            Text(centerTop, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Text(centerBottom, fontSize = 10.sp, color = TextMuted)
         }
     }
 }
 
-/** Vertical bars with gradient fill and a shadow for depth. */
+/** Capsule bars: the highest bar is coral, the rest are mint. Matches the mockup pills. */
 @Composable
 fun BarChart(bars: List<Pair<String, Int>>) {
     val max = (bars.maxOfOrNull { it.second } ?: 1).coerceAtLeast(1)
     Row(
-        Modifier.fillMaxWidth().height(160.dp),
+        Modifier.fillMaxWidth().height(92.dp),
         verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.SpaceEvenly,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        bars.forEach { (label, value) ->
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("$value", style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                Spacer(Modifier.height(4.dp))
-                Box(
-                    Modifier
-                        .width(18.dp)
-                        .height((110f * value / max).coerceAtLeast(4f).dp)
-                        .shadow(8.dp, RoundedCornerShape(6.dp), ambientColor = VioletDeep, spotColor = VioletDeep)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Brush.verticalGradient(listOf(VioletLight, Violet, VioletDeep)))
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(label, style = MaterialTheme.typography.labelSmall, color = TextMuted)
-            }
+        bars.forEach { (_, value) ->
+            val isTop = value == max && value > 0
+            Box(
+                Modifier
+                    .weight(1f)
+                    .widthIn(max = 22.dp)
+                    .height((92f * value / max).coerceAtLeast(10f).dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            if (isTop) listOf(GlassCoral.copy(alpha = 0.98f), GlassCoral.copy(alpha = 0.45f))
+                            else listOf(GlassMint.copy(alpha = 0.95f), GlassMint.copy(alpha = 0.45f))
+                        )
+                    ),
+            )
         }
     }
+}
+
+/** A thin light line between list rows. */
+@Composable
+fun ListDivider() {
+    Box(Modifier.fillMaxWidth().height(0.5.dp).background(Color.White.copy(alpha = 0.2f)))
+}
+
+/** Large page title, like "앨범" or "내 정보" in the mockup. */
+@Composable
+fun PageTitle(text: String) {
+    Text(text, fontSize = 27.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
 }
 
 @Composable
 fun SectionTitle(text: String, trailing: String? = null) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(text, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, modifier = Modifier.weight(1f))
         if (trailing != null) {
-            Text(trailing, style = MaterialTheme.typography.labelLarge, color = TextMuted)
+            Text(trailing, fontSize = 12.sp, color = TextMuted)
         }
     }
 }
 
+/** Screen header: a round glass back button on the left and a centered title. */
 @Composable
 fun ScreenHeader(title: String, onBack: (() -> Unit)? = null) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Box(
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
+        Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
         if (onBack != null) {
-            TextButton(onClick = onBack) { Text("뒤로", color = VioletLight) }
+            GlassSurface(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .size(34.dp)
+                    .clickable(onClick = onBack),
+                radius = 999.dp,
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIconView(LineIcon.Back, TextPrimary, size = 16.dp)
+            }
         }
-        Text(title, style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+/** Glass text field. Shows [placeholder] while empty. */
+@Composable
+fun GlassField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    password: Boolean = false,
+) {
+    GlassSurface(
+        modifier.fillMaxWidth().height(44.dp),
+        radius = 12.dp,
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp),
+            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+            decorationBox = { inner ->
+                if (value.isEmpty()) {
+                    Text(placeholder, fontSize = 14.sp, color = TextMuted)
+                }
+                inner()
+            },
+        )
+    }
+}
+
+/** White check circle used to mark a selected photo. */
+@Composable
+fun SelectTick(modifier: Modifier = Modifier) {
+    Box(
+        modifier.size(20.dp).clip(CircleShape).background(Color.White),
+        contentAlignment = Alignment.Center,
+    ) {
+        LineIconView(LineIcon.Check, Color(0xFF09090C), size = 12.dp)
     }
 }
