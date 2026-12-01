@@ -39,6 +39,18 @@ interface GlimpseRepository {
 
     suspend fun deleteFace(albumId: String): Unit = throw previewOnly()
     suspend fun searchMyPhotos(albumId: String): SearchResult = throw previewOnly()
+
+    /** The confirmed original, checked against its checksum (screen S06, AT-08). */
+    suspend fun downloadPhoto(albumId: String, photoId: String): DownloadedPhoto = throw previewOnly()
+
+    suspend fun albumActivity(albumId: String): AlbumActivity = throw previewOnly()
+
+    /** Analyze a FAILED photo again (uploader or owner). Returns the photo's new status. */
+    suspend fun retryAnalysis(albumId: String, photoId: String): String = throw previewOnly()
+
+    // Deletion (M4).
+    suspend fun deletePhoto(albumId: String, photoId: String): Unit = throw previewOnly()
+    suspend fun deleteAlbum(albumId: String): Unit = throw previewOnly()
 }
 
 private fun previewOnly() =
@@ -109,6 +121,17 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
 
     override suspend fun searchMyPhotos(albumId: String) = io { api.search(albumId) }
 
+    override suspend fun downloadPhoto(albumId: String, photoId: String) =
+        io { api.fetchOriginal(api.downloadTicket(albumId, photoId)) }
+
+    override suspend fun retryAnalysis(albumId: String, photoId: String) = io { api.retryAnalysis(albumId, photoId) }
+
+    override suspend fun albumActivity(albumId: String) = io { api.albumActivity(albumId) }
+
+    override suspend fun deletePhoto(albumId: String, photoId: String) = io { api.deletePhoto(albumId, photoId) }
+
+    override suspend fun deleteAlbum(albumId: String) = io { api.deleteAlbum(albumId) }
+
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) {
         try {
             block()
@@ -143,6 +166,11 @@ class LocalPreviewRepository : GlimpseRepository {
     }
 
     override suspend fun photos(albumId: String): List<AlbumPhoto> = emptyList()
+
+    override suspend fun deleteAlbum(albumId: String) = synchronized(albums) {
+        albums.removeAll { it.id == albumId }
+        Unit
+    }
 
     override suspend fun upload(albumId: String, file: PhotoFile, requestId: String, onStep: (UploadStep) -> Unit) {
         throw GlimpseException("PREVIEW_MODE", "미리보기 모드에서는 사진을 올릴 수 없어요.", retryable = false)

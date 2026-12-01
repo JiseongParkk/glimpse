@@ -24,6 +24,30 @@ def presigned_get(photo: dict, download: bool = False) -> str:
     return s3().generate_presigned_url("get_object", Params=params, ExpiresIn=VIEW_URL_SECONDS)
 
 
+def delete_all_versions(prefix: str, exact: bool = False) -> int:
+    """Delete every version and delete marker under prefix (or of exactly that key).
+
+    Deletion is complete only when no version is left (design section 18);
+    deleting something already gone counts as success.
+    """
+    deleted = 0
+    paginator = s3().get_paginator("list_object_versions")
+    for page in paginator.paginate(Bucket=bucket_name(), Prefix=prefix):
+        entries = page.get("Versions", []) + page.get("DeleteMarkers", [])
+        targets = [
+            {"Key": entry["Key"], "VersionId": entry["VersionId"]}
+            for entry in entries
+            if entry["Key"] == prefix or (not exact and entry["Key"].startswith(prefix))
+        ]
+        for start in range(0, len(targets), 1000):
+            chunk = targets[start:start + 1000]
+            response = s3().delete_objects(Bucket=bucket_name(), Delete={"Objects": chunk, "Quiet": True})
+            if response.get("Errors"):
+                raise RuntimeError(f"S3 delete failed for {len(response['Errors'])} versions")
+            deleted += len(chunk)
+    return deleted
+
+
 def read_version(key: str, version_id: str, limit: int = MAX_PHOTO_BYTES) -> bytes:
     """Read one pinned object version, never more than limit + 1 bytes."""
     body = s3().get_object(Bucket=bucket_name(), Key=key, VersionId=version_id)["Body"]

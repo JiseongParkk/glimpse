@@ -18,11 +18,11 @@ private const val MAX_PREVIEW_EDGE = 1600
 data class PhotoPreview(val bitmap: Bitmap, val displayName: String?)
 
 /** Read only a bounded preview. The original selected photo is never modified. */
-fun loadPhotoPreview(resolver: ContentResolver, uri: Uri): PhotoPreview {
+fun loadPhotoPreview(resolver: ContentResolver, uri: Uri, maxEdge: Int = MAX_PREVIEW_EDGE): PhotoPreview {
     val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         val source = ImageDecoder.createSource(resolver, uri)
         ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            val ratio = minOf(1.0, MAX_PREVIEW_EDGE.toDouble() / max(info.size.width, info.size.height))
+            val ratio = minOf(1.0, maxEdge.toDouble() / max(info.size.width, info.size.height))
             decoder.setTargetSize(
                 (info.size.width * ratio).roundToInt().coerceAtLeast(1),
                 (info.size.height * ratio).roundToInt().coerceAtLeast(1)
@@ -30,7 +30,7 @@ fun loadPhotoPreview(resolver: ContentResolver, uri: Uri): PhotoPreview {
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
     } else {
-        decodeLegacyPreview(resolver, uri)
+        decodeLegacyPreview(resolver, uri, maxEdge)
     }
     val name = try {
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -44,12 +44,12 @@ fun loadPhotoPreview(resolver: ContentResolver, uri: Uri): PhotoPreview {
     return PhotoPreview(bitmap, name)
 }
 
-private fun decodeLegacyPreview(resolver: ContentResolver, uri: Uri): Bitmap {
+private fun decodeLegacyPreview(resolver: ContentResolver, uri: Uri, maxEdge: Int): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IOException("Unsupported image")
     var sample = 1
-    while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_PREVIEW_EDGE) sample *= 2
+    while (max(bounds.outWidth, bounds.outHeight) / sample > maxEdge) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample }
     val bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
         ?: throw IOException("Unable to decode image")

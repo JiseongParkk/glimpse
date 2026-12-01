@@ -2,6 +2,7 @@ package com.example.glimpse.ui.album
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,7 +17,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -28,13 +28,10 @@ import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumPhoto
 import com.example.glimpse.data.GlimpseRepository
 import com.example.glimpse.data.GlimpseServices
-import com.example.glimpse.data.UploadStep
-import com.example.glimpse.data.readPhotoForUpload
 import com.example.glimpse.ui.ActionState
 import com.example.glimpse.ui.GlimpseViewModel
 import com.example.glimpse.ui.InviteInbox
 import com.example.glimpse.ui.Loadable
-import com.example.glimpse.ui.UploadState
 import com.example.glimpse.ui.auth.AuthFlow
 import com.example.glimpse.ui.photo.PhotoPickerScreen
 import com.example.glimpse.ui.photo.RemoteThumbnail
@@ -80,6 +77,7 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
             model = model, album = selected, onBack = { route = "detail" },
             onLeft = { selectedId = null; route = "list" },
         )
+        route == "settings" && model.albums is Loadable.Ready -> LaunchedEffect(Unit) { route = "list" }
         route == "create" -> CreateAlbumScreen(
             state = model.createState,
             isRemote = model.isRemote,
@@ -283,6 +281,7 @@ private fun AlbumDetailScreen(
     val photos = if (model.photosAlbumId == album.id) model.photos else Loadable.Loading
     // 0 = all photos, 1 = my photos (S03). Preview mode has no face search.
     var tab by rememberSaveable(album.id) { mutableStateOf(0) }
+    var openPhotoId by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
     Scaffold { insets ->
         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -310,6 +309,7 @@ private fun AlbumDetailScreen(
                 if (tab == 1 && model.isRemote) {
                     MyPhotosTab(model, album, onManageFace)
                 } else {
+                    model.activity?.let { ActivityCard(it) }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.album_photos), style = MaterialTheme.typography.titleLarge,
                             modifier = Modifier.weight(1f))
@@ -322,7 +322,30 @@ private fun AlbumDetailScreen(
                         is Loadable.Failed -> ErrorWithRetry(photos.message) { model.loadPhotos(album.id) }
                         is Loadable.Ready ->
                             if (photos.value.isEmpty()) Text(stringResource(R.string.album_no_photos))
-                            else PhotoGrid(photos.value)
+                            else PhotoGrid(photos.value, onOpen = {
+                                openPhotoId = it.id
+                                model.resetDeletePhoto()
+                                model.resetDownload()
+                            })
+                    }
+                    val opened = (photos as? Loadable.Ready)?.value?.firstOrNull { it.id == openPhotoId }
+                    if (opened != null) {
+                        PhotoViewerDialog(
+                            photo = opened,
+                            statusLabel = photoStatusLabel(opened.status),
+                            canRetryAnalysis = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
+                            retryState = model.retryAnalysisState,
+                            onRetryAnalysis = { model.retryAnalysis(album.id, opened.id) },
+                            canDelete = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
+                            deleteState = model.deletePhotoState,
+                            onDelete = { model.deletePhoto(album.id, opened.id) { openPhotoId = null } },
+                            canDownload = model.isRemote,
+                            download = model.download,
+                            onDownload = { model.downloadPhoto(album.id, opened.id) },
+                            onLocationRequested = model::downloadLocationRequested,
+                            onSave = model::saveDownload,
+                            onClose = { openPhotoId = null },
+                        )
                     }
                 }
                 Button(onClick = onAddPhoto, modifier = Modifier.fillMaxWidth()) {
@@ -350,7 +373,7 @@ private fun photoStatusLabel(status: String) = stringResource(
 )
 
 @Composable
-private fun PhotoGrid(photos: List<AlbumPhoto>) {
+private fun PhotoGrid(photos: List<AlbumPhoto>, onOpen: (AlbumPhoto) -> Unit) {
     val waiting = photos.count { it.status == "QUEUED" || it.status == "PROCESSING" }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.photo_summary, photos.size, waiting),
@@ -364,7 +387,8 @@ private fun PhotoGrid(photos: List<AlbumPhoto>) {
                             photoId = photo.id,
                             url = photo.displayUrl,
                             contentDescription = stringResource(R.string.album_photo_description),
-                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)),
+                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp))
+                                .clickable { onOpen(photo) },
                         )
                         Text(photoStatusLabel(photo.status), style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -378,56 +402,9 @@ private fun PhotoGrid(photos: List<AlbumPhoto>) {
 
 @Composable
 private fun UploadPhotoScreen(model: GlimpseViewModel, album: Album, onBack: () -> Unit) {
-    if (!model.isRemote) {
+    if (model.isRemote) {
+        MultiUploadScreen(model, album, onBack)
+    } else {
         PhotoPickerScreen(albumTitle = album.title, onBack = onBack)
-        return
-    }
-    val resolver = LocalContext.current.contentResolver
-    PhotoPickerScreen(albumTitle = album.title, onBack = onBack) { uri, selectionKey ->
-        // A new pick gets a new upload ID; retries of the same pick reuse it.
-        val requestId = rememberSaveable(selectionKey) { "upload-${UUID.randomUUID()}" }
-        LaunchedEffect(selectionKey) { model.prepareUpload(selectionKey) }
-        UploadSection(
-            state = model.upload,
-            onUpload = { model.upload(album.id, requestId) { readPhotoForUpload(resolver, uri) } },
-            onDone = onBack,
-        )
-    }
-}
-
-@Composable
-private fun UploadSection(state: UploadState, onUpload: () -> Unit, onDone: () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        when (state) {
-            UploadState.Idle -> Button(onClick = onUpload, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.upload_to_album))
-            }
-            UploadState.Reading, is UploadState.InProgress -> {
-                val label = when ((state as? UploadState.InProgress)?.step) {
-                    null -> R.string.upload_reading
-                    UploadStep.REQUESTING -> R.string.upload_requesting
-                    UploadStep.UPLOADING -> R.string.upload_sending
-                    UploadStep.CONFIRMING -> R.string.upload_confirming
-                }
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(stringResource(label))
-            }
-            UploadState.Done -> {
-                Text(stringResource(R.string.upload_done))
-                Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.back_to_album_action))
-                }
-            }
-            is UploadState.Failed -> {
-                Text(state.message, color = MaterialTheme.colorScheme.error)
-                if (state.retryable) {
-                    Button(onClick = onUpload, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.retry))
-                    }
-                } else {
-                    Text(stringResource(R.string.upload_pick_another), style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
     }
 }

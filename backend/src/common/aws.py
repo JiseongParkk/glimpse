@@ -57,6 +57,20 @@ def rekognition():
     return boto3.client("rekognition")
 
 
+@lru_cache(maxsize=None)
+def sqs():
+    return boto3.client("sqs")
+
+
+@lru_cache(maxsize=None)
+def cognito():
+    return boto3.client("cognito-idp")
+
+
+def queue_url() -> str:
+    return os.environ["QUEUE_URL"]
+
+
 def collection_prefix() -> str:
     return os.environ.get("COLLECTION_PREFIX", "glimpse-dev")
 
@@ -67,5 +81,7 @@ def to_ddb(item: dict) -> dict:
 
 
 def reset() -> None:
-    for factory in (dynamodb_resource, table, dynamodb, s3, rekognition):
-        factory.cache_clear()
+    for factory in (dynamodb_resource, table, dynamodb, s3, rekognition, sqs, cognito):
+        clear = getattr(factory, "cache_clear", None)  # tests may have swapped in a fake
+        if clear:
+            clear()

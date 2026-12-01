@@ -4,24 +4,25 @@ POST   /albums/{albumId}/face-profile/uploads  URL for the caller's own referenc
 PUT    /albums/{albumId}/face-profile          consent + verify exactly one face → READY
 GET    /albums/{albumId}/face-profile          caller's profile status
 DELETE /albums/{albumId}/face-profile          revoke: search blocked at once, reference deleted
-POST   /albums/{albumId}/searches              photos in this album whose faces match the profile
+POST   /albums/{albumId}/searches              photos in this album where the caller was found
 
-A profile belongs to one album and one user. The reference photo is never
-indexed into the Collection and is used only for its owner's searches.
+A profile belongs to one album and one user. Only members with a READY profile
+are ever looked for in photos (consent-only matching, common/matching.py); the
+worker stores "member appears in photo" matches and search simply reads them.
 """
 
-import os
 import re
 import uuid
 
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from common import aws, keys
+from common import aws, jobs, keys
 from common.access import require_member
-from common.aws import bucket_name, s3, table, table_name
+from common.aws import bucket_name, dynamodb, s3, table, table_name, to_ddb
 from common.faces import CONSENT_VERSION, revoke_profile
 from common.http import ApiError, bad_request, iso, iso_after, make_handler, now
+from common.matching import MIN_FACE_CONFIDENCE
 from common.storage import (
     ANALYSIS_PENDING_STATUSES,
     FILE_SIGNATURES,
@@ -31,14 +32,7 @@ from common.storage import (
 )
 
 UPLOAD_URL_SECONDS = 300
-MIN_FACE_CONFIDENCE = 90.0
-SEARCH_MAX_FACES = 4096  # Rekognition maximum; results beyond it are reported as truncated
 REFERENCE_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
-
-
-def _threshold() -> float:
-    # Candidate values 90/95/99 are to be tuned by the recognition experiment (section 21).
-    return float(os.environ.get("FACE_MATCH_THRESHOLD", "95"))
 
 
 def _profile_key(album_id: str, user_id: str) -> dict:
@@ -160,17 +154,31 @@ def register_profile(request):
     # Membership may have ended while Rekognition was working.
     require_member(album_id, user_id)
     consented_at = iso(now())
-    table().put_item(Item={
+    profile = {
         **_profile_key(album_id, user_id),
         "albumId": album_id,
         "userId": user_id,
         "status": "READY",
+        "referenceId": reference_id,
         "referenceKey": key,
         "versionId": version_id,
         "mimeType": mime_type,
         "consentVersion": CONSENT_VERSION,
         "consentedAt": consented_at,
-    })
+        # Photos already in the album are matched by a Job; search says so until it ends.
+        "matchStatus": "MATCHING",
+    }
+    job = jobs.new_job(jobs.match_profile_job_id(reference_id), jobs.MATCH_PROFILE, album_id,
+                       userId=user_id, referenceVersionId=version_id)
+    try:
+        dynamodb().transact_write_items(TransactItems=[
+            {"Put": {"TableName": table_name(), "Item": to_ddb(profile)}},
+            jobs.put_in_transaction(job, table_name()),
+        ])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        # Same reference registered twice: the first request already did all of this.
     # Replacing a profile: the pointer moved first, now remove the old reference (SD-04).
     _delete_other_references(album_id, user_id, key, version_id)
     return 200, {"status": "READY", "consentVersion": CONSENT_VERSION, "consentedAt": consented_at,
@@ -207,15 +215,33 @@ def _batch_get(keys_list: list) -> list:
     return items
 
 
-def _pending_count(album_id: str) -> int:
+def _pending_count(album_id: str, include_ready: bool) -> int:
+    """Photos that cannot be in the result yet: not analyzed, or (while the caller's
+    new face is still being matched against the album) not compared yet."""
+    waiting = set(ANALYSIS_PENDING_STATUSES) | ({"READY"} if include_ready else set())
     query = {"KeyConditionExpression": Key("PK").eq(keys.album_pk(album_id)) & Key("SK").begins_with(keys.PHOTO_PREFIX),
              "ProjectionExpression": "#s", "ExpressionAttributeNames": {"#s": "status"}}
     count = 0
     while True:
         page = table().query(**query)
-        count += sum(1 for item in page.get("Items", []) if item.get("status") in ANALYSIS_PENDING_STATUSES)
+        count += sum(1 for item in page.get("Items", []) if item.get("status") in waiting)
         if "LastEvaluatedKey" not in page:
             return count
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _my_matches(album_id: str, user_id: str) -> list:
+    query = {
+        "KeyConditionExpression": Key("PK").eq(keys.album_pk(album_id))
+        & Key("SK").begins_with(keys.match_user_prefix(user_id)),
+        "ConsistentRead": True,
+    }
+    found = []
+    while True:
+        page = table().query(**query)
+        found += page.get("Items", [])
+        if "LastEvaluatedKey" not in page:
+            return found
         query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
@@ -231,43 +257,18 @@ def search(request):
     album_id = request.path_id("albumId")
     album, _ = require_member(album_id, user_id)
     profile = _require_ready_profile(album_id, user_id)
-    pending = _pending_count(album_id)
-    result = {"items": [], "truncated": False, "pendingCount": pending,
+    matching = profile.get("matchStatus") == "MATCHING"
+    result = {"items": [], "truncated": False, "pendingCount": _pending_count(album_id, include_ready=matching),
               "indexRevision": int(album.get("indexRevision", 0))}
-    collection = album.get("collectionId")
-    if not collection:
-        return 200, result  # nothing has been analyzed in this album yet
 
-    reference = read_version(profile["referenceKey"], profile["versionId"])
-    try:
-        response = aws.rekognition().search_faces_by_image(
-            CollectionId=collection,  # this album only (AT-07)
-            Image={"Bytes": reference},
-            MaxFaces=SEARCH_MAX_FACES,
-            FaceMatchThreshold=_threshold(),
-        )
-    except ClientError as error:
-        code = error.response["Error"]["Code"]
-        if code == "ResourceNotFoundException":
-            return 200, result
-        if code == "InvalidParameterException":
-            raise ApiError(409, "PROFILE_UNUSABLE", "등록한 얼굴 사진을 사용할 수 없습니다. 다시 등록해 주세요.")
-        raise
-    matches = response.get("FaceMatches", [])
-
-    # Faces only count when they map to a photo that is still searchable (SD-05 step 6).
-    face_maps = _batch_get([{"PK": keys.album_pk(album_id), "SK": keys.face_sk(m["Face"]["FaceId"])}
-                            for m in matches])
-    by_face = {item["faceId"]: item for item in face_maps}
+    # Matches are kept per album (AT-07) and count only for the current reference photo.
     best = {}
-    for match in matches:
-        face_map = by_face.get(match["Face"]["FaceId"])
-        if not face_map:
+    for match in _my_matches(album_id, user_id):
+        if match.get("referenceVersionId") != profile["versionId"]:
             continue
-        photo_id = face_map["photoId"]
-        similarity = float(match.get("Similarity", 0))
-        if similarity > best.get(photo_id, (0, None))[0]:
-            best[photo_id] = (similarity, int(face_map["photoGeneration"]))
+        similarity = float(match["similarity"])
+        if similarity > best.get(match["photoId"], (0, None))[0]:
+            best[match["photoId"]] = (similarity, int(match["photoGeneration"]))
     photos = _batch_get([{"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)} for photo_id in best])
     usable = {
         photo["photoId"]: photo for photo in photos
@@ -288,7 +289,6 @@ def search(request):
         }
         for photo_id in ranked
     ]
-    result["truncated"] = len(matches) >= SEARCH_MAX_FACES
     return 200, result
 
 

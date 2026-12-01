@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import sys
-import uuid
 from pathlib import Path
 
 import boto3
@@ -35,10 +34,39 @@ def sha256_b64(content: bytes) -> str:
     return base64.b64encode(hashlib.sha256(content).digest()).decode("ascii")
 
 
+# call() sends "Bearer token-<userId>"; FakeCognito answers with these emails.
+EMAILS = {USER_A: "alice@example.com", USER_B: "bob@example.com"}
+
+
+class FakeCognito:
+    """GetUser with the caller's access token, as common/users.py uses it."""
+
+    def __init__(self):
+        from botocore.exceptions import ClientError
+        self._error = ClientError
+        self.calls = 0
+        self.down = False  # True: every call fails like an outage
+
+    def get_user(self, AccessToken):
+        self.calls += 1
+        user = AccessToken.removeprefix("token-")
+        if self.down or user not in EMAILS:
+            raise self._error({"Error": {"Code": "NotAuthorizedException", "Message": "x"}}, "GetUser")
+        return {"Username": user, "UserAttributes": [{"Name": "sub", "Value": user},
+                                                      {"Name": "email", "Value": EMAILS[user]}]}
+
+
 @pytest.fixture
-def aws():
+def cognito(aws):
+    return aws_clients.cognito()
+
+
+@pytest.fixture
+def aws(monkeypatch):
     with mock_aws():
         aws_clients.reset()
+        fake_cognito = FakeCognito()
+        monkeypatch.setattr(aws_clients, "cognito", lambda: fake_cognito)
         boto3.client("dynamodb").create_table(
             TableName=os.environ["TABLE_NAME"],
             BillingMode="PAY_PER_REQUEST",
@@ -86,58 +114,50 @@ def _people(image_bytes: bytes) -> list:
 class FakeRekognition:
     """In-memory stand-in for the Rekognition calls Glimpse uses.
 
-    A face is a person label embedded in the image (see face_jpeg); searching
-    for a person returns every indexed face with the same label.
+    A face is a person label embedded in the image (see face_jpeg). CompareFaces
+    finds the source's person among the target's labels. Only the Collection
+    deletions remain, for albums analyzed before consent-only matching; there is
+    deliberately no IndexFaces or CreateCollection, so any call to them fails.
     """
 
     def __init__(self):
         from botocore.exceptions import ClientError
         self._error = ClientError
         self.collections = {}  # collection -> {face_id: (person, external_id)}
-        self.fail_next = []  # error codes to raise on the next index_faces calls
+        self.fail_next = []  # error codes to raise on the next analysis calls
         self.calls = []
 
     def _raise(self, code):
         raise self._error({"Error": {"Code": code, "Message": code}}, "Fake")
 
-    def create_collection(self, CollectionId):
-        self.calls.append(("create_collection", CollectionId))
-        if CollectionId in self.collections:
-            self._raise("ResourceAlreadyExistsException")
-        self.collections[CollectionId] = {}
-        return {"StatusCode": 200}
-
-    def index_faces(self, CollectionId, Image, ExternalImageId, MaxFaces, **_):
-        self.calls.append(("index_faces", CollectionId, ExternalImageId))
-        if self.fail_next:
-            self._raise(self.fail_next.pop(0))
-        if CollectionId not in self.collections:
-            self._raise("ResourceNotFoundException")
-        records = []
-        for person in _people(Image["Bytes"])[:MaxFaces]:
-            face_id = str(uuid.uuid4())
-            self.collections[CollectionId][face_id] = (person, ExternalImageId)
-            records.append({"Face": {"FaceId": face_id, "ExternalImageId": ExternalImageId}})
-        return {"FaceRecords": records, "UnindexedFaces": []}
-
     def detect_faces(self, Image, **_):
         self.calls.append(("detect_faces",))
+        if self.fail_next:
+            self._raise(self.fail_next.pop(0))
         return {"FaceDetails": [{"Confidence": 99.5} for _ in _people(Image["Bytes"])]}
 
-    def search_faces_by_image(self, CollectionId, Image, MaxFaces, FaceMatchThreshold):
-        self.calls.append(("search_faces_by_image", CollectionId))
+    def compare_faces(self, SourceImage, TargetImage, SimilarityThreshold, **_):
+        """The source's person is found among the target's people; fewer people, higher score."""
+        source, target = _people(SourceImage["Bytes"]), _people(TargetImage["Bytes"])
+        self.calls.append(("compare_faces", source[0] if source else None, tuple(target)))
+        if self.fail_next:
+            self._raise(self.fail_next.pop(0))
+        if not source:
+            self._raise("InvalidParameterException")
+        similarity = 99.0 - 0.5 * (len(target) - 1)
+        matches = [{"Similarity": similarity, "Face": {"Confidence": 99.0}}
+                   for person in target if person == source[0]]
+        unmatched = [{"Confidence": 99.0} for person in target if person != source[0]]
+        if similarity < SimilarityThreshold:
+            matches = []
+        return {"FaceMatches": matches, "UnmatchedFaces": unmatched}
+
+    def delete_collection(self, CollectionId):
+        self.calls.append(("delete_collection", CollectionId))
         if CollectionId not in self.collections:
             self._raise("ResourceNotFoundException")
-        people = _people(Image["Bytes"])
-        if not people:
-            self._raise("InvalidParameterException")
-        wanted = people[0]
-        matches = [
-            {"Similarity": 99.0 - index * 0.5, "Face": {"FaceId": face_id}}
-            for index, (face_id, (person, _)) in enumerate(self.collections[CollectionId].items())
-            if person == wanted
-        ]
-        return {"FaceMatches": matches[:MaxFaces]}
+        del self.collections[CollectionId]
+        return {"StatusCode": 200}
 
     def delete_faces(self, CollectionId, FaceIds):
         self.calls.append(("delete_faces", CollectionId, tuple(FaceIds)))
@@ -156,10 +176,13 @@ def rekognition(aws, monkeypatch):
 def call(handler, route, user=USER_A, path=None, query=None, body=None):
     """Invoke a handler with an API Gateway HTTP API (payload v2) event."""
     context = {"requestId": "test-request"}
+    headers = {}
     if user is not None:
         context["authorizer"] = {"jwt": {"claims": {"sub": user}}}
+        headers["authorization"] = f"Bearer token-{user}"
     event = {
         "routeKey": route,
+        "headers": headers,
         "pathParameters": path,
         "queryStringParameters": query,
         "body": None if body is None else json.dumps(body),

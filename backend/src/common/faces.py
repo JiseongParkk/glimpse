@@ -1,64 +1,33 @@
-"""Rekognition Collection per album and face-reference cleanup (design sections 04, 06, 19)."""
+"""Face consent and reference cleanup (design sections 06, 19)."""
 
 import logging
 
 from botocore.exceptions import ClientError
 
-from . import keys
-from . import aws
-from .aws import bucket_name, collection_prefix, s3, table
+from . import jobs, keys
+from .aws import collection_prefix, table
 from .http import iso, now
+from .matching import delete_matches
+from .storage import delete_all_versions
 
 logger = logging.getLogger("glimpse")
 
-CONSENT_VERSION = "glimpse-face-2026-11-v1"
+CONSENT_VERSION = "glimpse-face-2026-11-v2"
 
 
 def collection_id(album_id: str) -> str:
+    # Albums analyzed before consent-only matching have a Collection of photo faces.
+    # Nothing creates one any more; album deletion still removes an old one.
     return f"{collection_prefix()}-{album_id}"
-
-
-def ensure_collection(album: dict) -> str:
-    """Return the album's Collection, creating it on first use.
-
-    Albums are created ACTIVE without a Collection (M1); the first face
-    operation creates it. Creating twice is harmless.
-    """
-    existing = album.get("collectionId")
-    if existing:
-        return existing
-    album_id = album["albumId"]
-    wanted = collection_id(album_id)
-    try:
-        aws.rekognition().create_collection(CollectionId=wanted)
-    except ClientError as error:
-        if error.response.get("Error", {}).get("Code") != "ResourceAlreadyExistsException":
-            raise
-    table().update_item(
-        Key={"PK": keys.album_pk(album_id), "SK": keys.META},
-        UpdateExpression="SET collectionId = if_not_exists(collectionId, :c)",
-        ExpressionAttributeValues={":c": wanted},
-    )
-    album["collectionId"] = wanted
-    return wanted
 
 
 def delete_reference_objects(album_id: str, user_id: str) -> int:
     """Delete every version and delete marker under the user's reference prefix."""
-    prefix = keys.reference_prefix(album_id, user_id)
-    deleted = 0
-    paginator = s3().get_paginator("list_object_versions")
-    for page in paginator.paginate(Bucket=bucket_name(), Prefix=prefix):
-        entries = page.get("Versions", []) + page.get("DeleteMarkers", [])
-        targets = [{"Key": e["Key"], "VersionId": e["VersionId"]} for e in entries if e["Key"].startswith(prefix)]
-        if targets:
-            s3().delete_objects(Bucket=bucket_name(), Delete={"Objects": targets, "Quiet": True})
-            deleted += len(targets)
-    return deleted
+    return delete_all_versions(keys.reference_prefix(album_id, user_id))
 
 
 def revoke_profile(album_id: str, user_id: str) -> str:
-    """Stop search at once, then remove the reference photo (UC-11).
+    """Stop search at once, then remove the matches and the reference photo (UC-11).
 
     Returns the final status: REVOKED, REVOKING when cleanup must be retried,
     or NONE when there was no profile.
@@ -76,10 +45,15 @@ def revoke_profile(album_id: str, user_id: str) -> str:
             ExpressionAttributeValues={":revoking": "REVOKING", ":at": iso(now())},
         )
     try:
+        # REVOKING is already set, so no new match can be written (matching.record_match).
+        delete_matches(album_id, user_id=user_id)
         delete_reference_objects(album_id, user_id)
     except ClientError as error:
         logger.error('{"event":"reference_cleanup_failed","awsError":"%s"}',
                      error.response.get("Error", {}).get("Code", ""))
+        # Search stays blocked; the worker retries the cleanup (UC-11, AT-06).
+        jobs.enqueue(jobs.new_job(jobs.revoke_profile_job_id(album_id, user_id), jobs.REVOKE_PROFILE,
+                                  album_id, userId=user_id))
         return "REVOKING"
     table().update_item(
         Key=key,
