@@ -8,7 +8,8 @@ import androidx.compose.runtime.Composable
 // identical on every device and wallpaper.
 private val GlimpseColors = darkColorScheme(
     primary = Violet,
-    onPrimary = TextPrimary,
+    // Dark text on the violet accent: 5.2:1 contrast (light text was only 3.2:1).
+    onPrimary = Ink0,
     primaryContainer = VioletContainer,
     onPrimaryContainer = VioletLight,
     secondary = TextMuted,

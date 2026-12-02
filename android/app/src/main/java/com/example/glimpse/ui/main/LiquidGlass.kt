@@ -4,10 +4,21 @@ import android.graphics.RenderEffect as AndroidRenderEffect
 import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Box
@@ -22,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
@@ -44,6 +56,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -59,6 +72,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.BitmapFactory
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -70,10 +86,10 @@ import com.example.glimpse.R
  *
  * 1. GlassRoot paints the wallpaper once behind the whole screen.
  * 2. Each GlassSurface paints the same wallpaper again, shifted so it lines up,
- *    inside its own shape. The copy is lightly blurred (Android 12+) and bent by a
+ *    inside its own shape. Near the edges that copy is bent by a
  *    magnifier shader (Android 13+), so the glass looks like curved glass.
- * 3. A thin light border finishes the edge.
- * Below Android 12 there is no blur, so a faint white film is used instead.
+ * 3. A soft white haze along every edge and a thin light border finish the rim.
+ * Below Android 13 there is no magnifier; the glass is clear with the hazy rim only.
  */
 
 val GlassCoral = Color(0xFFFF9A7A)
@@ -82,12 +98,24 @@ val GlassSky = Color(0xFF9CC4FF)
 val GlassSand = Color(0xFFFFE9A6)
 
 /** Secondary text: the mockup's ink color at 66% opacity. */
-val TextMuted = Color(0xFFF5F6FA).copy(alpha = 0.66f)
+val TextMuted = Color(0xFFF5F6FA).copy(alpha = 0.82f)
 
 /** The mockup is designed on a 270dp-wide screen. The whole UI is scaled to that width. */
 private val DesignWidth = 270.dp
 
-/** The mockup wallpaper image (res/drawable-nodpi/glimpse_wallpaper.png). */
+/** Largest enlargement. Wider screens (landscape, tablets) keep this size and gain space instead. */
+private const val MaxScale = 1.6f
+
+/** The device's own density, for screens that should not be enlarged. */
+val LocalBaseDensity = compositionLocalOf<Density?> { null }
+
+/** Soft dark shadow behind text, so it stays readable on the bright parts of the wallpaper. */
+private val GlassTextStyle = TextStyle(
+    color = Color(0xFFF5F6FA),
+    shadow = Shadow(color = Color.Black.copy(alpha = 0.6f), offset = Offset(0f, 1f), blurRadius = 6f),
+)
+
+/** The mockup wallpaper image (res/drawable-nodpi/glimpse_wallpaper.webp). */
 val LocalWallpaper = compositionLocalOf<ImageBitmap?> { null }
 
 private val rimBrush = Brush.verticalGradient(
@@ -101,7 +129,7 @@ private val rimBrush = Brush.verticalGradient(
 /** Size of the wallpaper area, shared by every glass surface below the root. */
 val LocalGlassRootSize = compositionLocalOf<State<Size>> { mutableStateOf(Size.Zero) }
 
-/** Loads the mockup wallpaper PNG from res/drawable-nodpi. Returns null if it cannot be read. */
+/** Loads the mockup wallpaper image from res/drawable-nodpi. Returns null if it cannot be read. */
 private fun loadWallpaper(context: android.content.Context): ImageBitmap? = try {
     BitmapFactory.decodeResource(context.resources, R.drawable.glimpse_wallpaper)?.asImageBitmap()
 } catch (e: Exception) {
@@ -109,8 +137,9 @@ private fun loadWallpaper(context: android.content.Context): ImageBitmap? = try 
 }
 
 /**
- * Paints the screen background and scales the UI so it is laid out on a 270dp-wide screen,
- * the same proportions as the mockup. Sizes in dp and sp both follow that one scale.
+ * Paints the screen background and enlarges the UI so a phone in portrait is laid out like the
+ * 270dp-wide mockup. The enlargement is capped at [MaxScale], so landscape and tablets do not
+ * blow the UI up; there the content is a centred column instead.
  */
 @Composable
 fun GlassRoot(content: @Composable BoxScope.() -> Unit) {
@@ -119,14 +148,15 @@ fun GlassRoot(content: @Composable BoxScope.() -> Unit) {
     val wallpaper = remember(context) { loadWallpaper(context) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val base = LocalDensity.current
-        val scale = maxWidth / DesignWidth
+        val scale = (maxWidth / DesignWidth).coerceIn(1f, MaxScale)
         CompositionLocalProvider(
+            LocalBaseDensity provides base,
             // Only the density is scaled. sp already follows density, so fontScale stays as it is.
             LocalDensity provides Density(base.density * scale, base.fontScale),
             LocalWallpaper provides wallpaper,
             LocalGlassRootSize provides sizeState,
             // Plain text style: no fixed line height, so text sits in the middle of its box.
-            LocalTextStyle provides TextStyle(color = Color(0xFFF5F6FA)),
+            LocalTextStyle provides GlassTextStyle,
         ) {
             Box(
                 Modifier
@@ -213,27 +243,51 @@ fun GlassSurface(
     }
 }
 
-/** Dimmed scrim with a glass sheet at the bottom. Tapping the scrim closes it. */
+/** Shows [content] at the device's normal size, for screens with their own full layout. */
+@Composable
+fun UnscaledContent(content: @Composable () -> Unit) {
+    val base = LocalBaseDensity.current ?: LocalDensity.current
+    CompositionLocalProvider(
+        LocalDensity provides base,
+        LocalTextStyle provides MaterialTheme.typography.bodyLarge,
+        content = content,
+    )
+}
+
+/**
+ * Dimmed scrim with a glass sheet at the bottom.
+ * - Tapping the scrim or pressing back closes the sheet (the app stays open).
+ * - Taps on the sheet itself stay in the sheet.
+ * - The sheet moves up with the keyboard, and scrolls if the screen is short.
+ */
 @Composable
 fun GlassSheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    BackHandler(onBack = onDismiss)
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .matchParentSize()
                 .background(Color.Black.copy(alpha = 0.45f))
-                .clickable(onClick = onDismiss)
+                .clickable(onClickLabel = "닫기", onClick = onDismiss)
+                .semantics { contentDescription = "시트 닫기" }
         )
         GlassSurface(
             Modifier
                 .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
-                .fillMaxWidth(),
+                .widthIn(max = 320.dp)
+                .fillMaxWidth()
+                // Swallow taps so they do not reach the scrim behind the sheet.
+                .pointerInput(Unit) { detectTapGestures { } },
             radius = 28.dp,
         ) {
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,

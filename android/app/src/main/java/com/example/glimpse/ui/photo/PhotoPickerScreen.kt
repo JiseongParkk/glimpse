@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -255,7 +256,8 @@ private fun PhotoFrame(preview: PreviewState) {
                 bitmap = preview.photo.bitmap.asImageBitmap(),
                 contentDescription = stringResource(R.string.selected_photo_description),
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+                // Fit shows the whole photo; nothing is cut off at the edges.
+                contentScale = ContentScale.Fit
             )
         }
     }
@@ -263,7 +265,7 @@ private fun PhotoFrame(preview: PreviewState) {
 
 /**
  * Pill button with depth.
- * primary: violet gradient, colored glow beneath, and a white highlight on the top edge.
+ * primary: deep violet gradient, colored glow beneath, and a white highlight on the top edge.
  * secondary: glass surface with a hairline edge.
  * Disabled buttons fade instead of disappearing so the layout stays still.
  */
@@ -276,7 +278,8 @@ private fun PremiumButton(
 ) {
     val shape = RoundedCornerShape(14.dp)
     val fill = if (primary) {
-        Brush.linearGradient(listOf(VioletLight, Violet, VioletDeep))
+        // Deep violet only: white text stays above 6.8:1 contrast across the whole button.
+        Brush.linearGradient(listOf(VioletDeep, Color(0xFF4A31B8)))
     } else {
         Brush.verticalGradient(listOf(Ink3, Ink2))
     }
@@ -297,7 +300,7 @@ private fun PremiumButton(
             .clip(shape)
             .background(fill)
             .border(1.dp, edge, shape)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
