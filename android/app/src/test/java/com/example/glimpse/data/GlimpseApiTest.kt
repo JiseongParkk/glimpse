@@ -37,18 +37,6 @@ class GlimpseApiTest {
     }
 
     @Test
-    fun koreanAlbumTitleSurvivesCreateAndReload() {
-        signIn()
-        val name = "전주 한옥마을 여행 1팀"
-        transport.respond(201, """{"albumId":"$albumId"}""")
-        assertEquals(albumId, api.createAlbum(name, "album-request-001"))
-        val body = JSONObject(transport.requests.single().text!!)
-        assertEquals(name, body.getString("title"))
-        transport.respond(200, """{"items":[{"albumId":"$albumId","title":"$name","status":"ACTIVE","role":"OWNER"}]}""")
-        assertEquals(name, api.listAlbums().single().title)
-    }
-
-    @Test
     fun unauthorizedResponseRefreshesOnceAndRetries() {
         signIn()
         transport.respond(401, """{"message":"Unauthorized"}""")

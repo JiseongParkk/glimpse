@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -35,9 +34,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -45,7 +41,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.glimpse.ui.photo.RemoteThumbnail
 import com.example.glimpse.ui.theme.TextPrimary
 
 /** Liquid glass card with 26dp corners. Nothing is opaque: the wallpaper shows through. */
@@ -71,7 +66,7 @@ fun RaisedButton(
         modifier
             .height(if (compact) 28.dp else 34.dp)
             .alpha(if (enabled) 1f else 0.45f)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(enabled = enabled, onClick = onClick),
         radius = 12.dp,
         contentAlignment = Alignment.Center,
     ) {
@@ -133,11 +128,7 @@ fun AlbumStack(photos: List<DemoPhoto>) {
                     .size(46.dp, 56.dp)
                     .graphicsLayer { rotationZ = angles[i] },
                 radius = 12.dp,
-            ) {
-                photos.getOrNull(i)?.let { photo ->
-                    RemoteThumbnail(photo.label, photo.url, "앨범 표지", Modifier.size(46.dp, 56.dp))
-                }
-            }
+            ) {}
         }
     }
 }
@@ -184,53 +175,30 @@ fun DonutChart(
     }
 }
 
-/**
- * Capsule bars with month labels. Each bar has a faint full-height track, and only the
- * coloured part shows the count, so a month with no photos is an empty track.
- * The highest month is coral, the rest are mint.
- */
+/** Capsule bars: the highest bar is coral, the rest are mint. Matches the mockup pills. */
 @Composable
 fun BarChart(bars: List<Pair<String, Int>>) {
     val max = (bars.maxOfOrNull { it.second } ?: 1).coerceAtLeast(1)
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().height(92.dp),
+        verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        bars.forEach { (label, value) ->
+        bars.forEach { (_, value) ->
             val isTop = value == max && value > 0
-            Column(
+            Box(
                 Modifier
                     .weight(1f)
-                    .semantics(mergeDescendants = true) { contentDescription = "$label 사진 ${value}장" },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Box(
-                    Modifier
-                        .widthIn(max = 22.dp)
-                        .fillMaxWidth()
-                        .height(78.dp)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(Color.White.copy(alpha = 0.10f)),
-                    contentAlignment = Alignment.BottomCenter,
-                ) {
-                    if (value > 0) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .fillMaxHeight(value.toFloat() / max)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(
-                                    Brush.verticalGradient(
-                                        if (isTop) listOf(GlassCoral.copy(alpha = 0.98f), GlassCoral.copy(alpha = 0.45f))
-                                        else listOf(GlassMint.copy(alpha = 0.95f), GlassMint.copy(alpha = 0.45f))
-                                    )
-                                ),
+                    .widthIn(max = 22.dp)
+                    .height((92f * value / max).coerceAtLeast(10f).dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            if (isTop) listOf(GlassCoral.copy(alpha = 0.98f), GlassCoral.copy(alpha = 0.45f))
+                            else listOf(GlassMint.copy(alpha = 0.95f), GlassMint.copy(alpha = 0.45f))
                         )
-                    }
-                }
-                Text(label, fontSize = 9.sp, color = TextMuted, maxLines = 1)
-            }
+                    ),
+            )
         }
     }
 }
@@ -270,8 +238,7 @@ fun ScreenHeader(title: String, onBack: (() -> Unit)? = null) {
                 Modifier
                     .align(Alignment.CenterStart)
                     .size(34.dp)
-                    .clickable(role = Role.Button, onClick = onBack)
-                    .semantics { contentDescription = "뒤로" },
+                    .clickable(onClick = onBack),
                 radius = 999.dp,
                 contentAlignment = Alignment.Center,
             ) {
@@ -301,10 +268,7 @@ fun GlassField(
             singleLine = true,
             textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp),
             visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp)
-                .semantics { contentDescription = placeholder },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
             decorationBox = { inner ->
                 if (value.isEmpty()) {
                     Text(placeholder, fontSize = 14.sp, color = TextMuted)

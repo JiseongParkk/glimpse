@@ -6,9 +6,9 @@ import androidx.compose.ui.graphics.Color
  * Sample data for the preview UI. Used only in preview mode (no server).
  * When the server features are connected, these lists are replaced by real data.
  */
-data class DemoPhoto(val label: String, val day: String, val url: String)
+data class DemoPhoto(val label: String, val color: Color, val month: Int)
 
-data class DemoAlbum(val id: String, val title: String, val members: Int?, val photos: List<DemoPhoto>)
+data class DemoAlbum(val id: Int, val title: String, val members: Int, val photos: List<DemoPhoto>)
 
 data class DemoRequest(val id: Int, val from: String, val kind: String)
 

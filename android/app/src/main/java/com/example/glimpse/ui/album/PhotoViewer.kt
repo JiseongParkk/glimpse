@@ -11,9 +11,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -50,9 +48,7 @@ import java.io.IOException
  */
 @Composable
 internal fun PhotoViewerDialog(
-    photoId: String,
-    displayUrl: String,
-    albumPhoto: AlbumPhoto?,
+    photo: AlbumPhoto,
     statusLabel: String,
     canRetryAnalysis: Boolean,
     retryState: ActionState,
@@ -67,7 +63,7 @@ internal fun PhotoViewerDialog(
     onSave: (write: ((ByteArray) -> Unit)?) -> Unit,
     onClose: () -> Unit,
 ) {
-    var confirm by rememberSaveable(photoId) { mutableStateOf(false) }
+    var confirm by rememberSaveable(photo.id) { mutableStateOf(false) }
     val resolver = LocalContext.current.contentResolver
     val saveTo: (Uri?) -> Unit = { uri ->
         onSave(uri?.let { target ->
@@ -80,29 +76,29 @@ internal fun PhotoViewerDialog(
     val saveJpeg = rememberLauncherForActivityResult(CreateDocument("image/jpeg"), saveTo)
     val savePng = rememberLauncherForActivityResult(CreateDocument("image/png"), saveTo)
     LaunchedEffect(download) {
-        if (download is DownloadState.Ready && download.photoId == photoId) {
+        if (download is DownloadState.Ready && download.photoId == photo.id) {
             // Moves to ChoosingLocation first, so recomposition after rotation does not open a second dialog.
             onLocationRequested()
             (if (download.file.mimeType == "image/png") savePng else saveJpeg).launch(download.file.fileName)
         }
     }
 
-    val mine = download.photoId == photoId
+    val mine = download.photoId == photo.id
     val saving = mine && download !is DownloadState.Saved && download !is DownloadState.Failed
     val busy = deleteState == ActionState.Busy || retryState == ActionState.Busy || saving
     Dialog(onDismissRequest = { if (!busy) onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(shape = RoundedCornerShape(24.dp), modifier = Modifier.widthIn(max = 600.dp).padding(16.dp)) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 RemoteThumbnail(
-                    photoId = photoId,
-                    url = displayUrl,
+                    photoId = photo.id,
+                    url = photo.displayUrl,
                     contentDescription = stringResource(R.string.album_photo_description),
                     modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(16.dp)),
                     contentScale = ContentScale.Fit,
                 )
                 val uploader = when {
-                    albumPhoto?.uploadedByMe == true -> stringResource(R.string.uploader_me)
-                    albumPhoto?.uploaderName != null -> albumPhoto.uploaderName
+                    photo.uploadedByMe -> stringResource(R.string.uploader_me)
+                    photo.uploaderName != null -> photo.uploaderName
                     else -> stringResource(R.string.uploader_unknown)
                 }
                 Text(stringResource(R.string.photo_uploader, uploader), style = MaterialTheme.typography.bodyMedium)
@@ -115,7 +111,7 @@ internal fun PhotoViewerDialog(
                 if (retryState is ActionState.Failed) {
                     Text(retryState.message, color = MaterialTheme.colorScheme.error)
                 }
-                if (canRetryAnalysis) {
+                if (canRetryAnalysis && photo.status == "FAILED") {
                     Text(stringResource(R.string.analysis_failed_hint), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedButton(onClick = onRetryAnalysis, enabled = !busy, modifier = Modifier.fillMaxWidth()) {

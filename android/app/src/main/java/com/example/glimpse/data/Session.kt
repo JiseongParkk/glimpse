@@ -11,18 +11,13 @@ class Session(
     @Volatile
     private var tokens: AuthTokens? = null
 
-    @Volatile var email: String? = null
-        private set
-
     val isSignedIn: Boolean get() = tokens != null
 
     fun signIn(email: String, password: String) {
         tokens = auth.signIn(email.trim(), password)
-        this.email = email.trim()
     }
 
     fun signOut() {
-        email = null
         tokens = null
     }
 

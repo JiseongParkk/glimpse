@@ -285,22 +285,3 @@ private fun Reset(model: GlimpseViewModel, email: String, onDone: () -> Unit, on
     }
     TextButton(onClick = onBack, enabled = !busy) { Text(stringResource(R.string.back)) }
 }
-
-/** Reuse the existing Cognito email-code recovery flow from the signed-in profile. */
-@Composable
-internal fun ProfilePasswordReset(model: GlimpseViewModel, onBack: () -> Unit) {
-    val email = model.signedInEmail
-    var sent by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (sent) Reset(model, email, onDone = onBack, onBack = onBack)
-        else {
-            Text(stringResource(R.string.reset_title))
-            Text(email)
-            AuthError(model.authState)
-            Button(enabled = email.isNotBlank() && model.authState != ActionState.Busy,
-                onClick = { model.forgotPassword(email) { sent = true } }) { Text(stringResource(R.string.send_code)) }
-            TextButton(onClick = onBack) { Text(stringResource(R.string.back)) }
-        }
-    }
-}

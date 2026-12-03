@@ -8,7 +8,6 @@ interface GlimpseRepository {
     /** False in local preview mode, where nothing is sent to a server. */
     val isRemote: Boolean
     val isSignedIn: Boolean
-    val accountEmail: String? get() = null
 
     suspend fun signIn(email: String, password: String)
     fun signOut()
@@ -25,8 +24,6 @@ interface GlimpseRepository {
     suspend fun resendCode(email: String): Unit = throw previewOnly()
     suspend fun forgotPassword(email: String): Unit = throw previewOnly()
     suspend fun confirmForgotPassword(email: String, code: String, newPassword: String): Unit = throw previewOnly()
-    suspend fun renameAlbum(albumId: String, title: String): String = throw previewOnly()
-
     suspend fun albumDetail(albumId: String): AlbumDetail = throw previewOnly()
     suspend fun createInvite(albumId: String): Invite = throw previewOnly()
     suspend fun revokeInvite(albumId: String, inviteId: String): Unit = throw previewOnly()
@@ -51,8 +48,6 @@ interface GlimpseRepository {
     /** Analyze a FAILED photo again (uploader or owner). Returns the photo's new status. */
     suspend fun retryAnalysis(albumId: String, photoId: String): String = throw previewOnly()
 
-    suspend fun setPhotoDate(albumId: String, photoId: String, day: String?): Unit = throw previewOnly()
-
     // Deletion (M4).
     suspend fun deletePhoto(albumId: String, photoId: String): Unit = throw previewOnly()
     suspend fun deleteAlbum(albumId: String): Unit = throw previewOnly()
@@ -64,7 +59,6 @@ private fun previewOnly() =
 class RemoteGlimpseRepository(private val session: Session, private val api: GlimpseApi) : GlimpseRepository {
     override val isRemote = true
     override val isSignedIn: Boolean get() = session.isSignedIn
-    override val accountEmail: String? get() = session.email
 
     override suspend fun signIn(email: String, password: String) = io { session.signIn(email, password) }
 
@@ -102,8 +96,6 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
     override suspend fun confirmForgotPassword(email: String, code: String, newPassword: String) =
         io { session.confirmForgotPassword(email, code, newPassword) }
 
-    override suspend fun renameAlbum(albumId: String, title: String) = io { api.renameAlbum(albumId, title) }
-
     override suspend fun albumDetail(albumId: String) = io { api.albumDetail(albumId) }
 
     override suspend fun createInvite(albumId: String) = io { api.createInvite(albumId) }
@@ -131,9 +123,6 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
 
     override suspend fun downloadPhoto(albumId: String, photoId: String) =
         io { api.fetchOriginal(api.downloadTicket(albumId, photoId)) }
-
-    override suspend fun setPhotoDate(albumId: String, photoId: String, day: String?) =
-        io { api.setPhotoDate(albumId, photoId, day) }
 
     override suspend fun retryAnalysis(albumId: String, photoId: String) = io { api.retryAnalysis(albumId, photoId) }
 
@@ -174,13 +163,6 @@ class LocalPreviewRepository : GlimpseRepository {
         requests.getOrPut(requestId) {
             UUID.randomUUID().toString().also { albums.add(0, Album(it, title, "ACTIVE", "OWNER")) }
         }
-    }
-
-    override suspend fun renameAlbum(albumId: String, title: String): String = synchronized(albums) {
-        val index = albums.indexOfFirst { it.id == albumId }
-        if (index < 0) throw GlimpseException("NOT_FOUND", "앨범을 찾을 수 없어요.", retryable = false)
-        albums[index] = albums[index].copy(title = title)
-        title
     }
 
     override suspend fun photos(albumId: String): List<AlbumPhoto> = emptyList()
