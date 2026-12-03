@@ -1,0 +1,879 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Glimpse backend (design v0.1): Cognito login, albums and invites (M1-M2),
+  photo upload with confirmed S3 versions, face indexing worker, face profile
+  and search with one Rekognition Collection per album (M3), Outbox delivery
+  through SQS with a DLQ, and photo/album deletion cleanup (M4).
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev]
+    Description: Deployment stage. Only a single dev environment exists for now.
+  InviteLinkBase:
+    Type: String
+    Default: glimpse://invite
+    Description: Start of invite links; the app opens this scheme. Replace with an https App Link later.
+  ExistingLambdaRole:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]*$"
+    Description: >
+      Leave empty to create least-privilege roles for each function. Set to an
+      existing role name (LabRole in AWS Academy Learner Lab, which cannot create
+      IAM roles) to run both functions with that role instead.
+  FaceMatchThreshold:
+    Type: Number
+    Default: 95
+    MinValue: 80
+    MaxValue: 99
+    Description: >
+      Rekognition similarity cut-off for "my photos". 90/95/99 are candidates to
+      tune with the consented test set (design section 21); not a probability.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Optional address that receives alarm emails (DLQ, worker errors, stuck
+      jobs). Leave empty to keep the alarms visible in CloudWatch only.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    Description: >
+      Monthly cost budget for the whole account (USD). AlarmEmail gets a mail
+      at 80% of actual and 100% of forecast spend. 0 skips the budget. A budget
+      only warns; it never stops anything (design section 20).
+
+Conditions:
+  CreateRoles: !Equals [!Ref ExistingLambdaRole, ""]
+  NotifyByEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+  CreateBudget: !Not [!Equals [!Ref MonthlyBudgetUsd, 0]]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 15
+    CodeUri: ../backend/src
+    LoggingConfig:
+      LogFormat: JSON
+      ApplicationLogLevel: INFO
+      SystemLogLevel: WARN
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Table
+        BUCKET_NAME: !Ref PhotoBucket
+        COLLECTION_PREFIX: !Sub glimpse-${Stage}
+        LOG_LEVEL: INFO
+
+Resources:
+  # ---------- Authentication (design section 08, S1) ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub glimpse-${Stage}-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Glimpse 인증 코드
+        EmailMessage: "Glimpse 인증 코드는 {####} 입니다. 앱에 입력해 주세요."
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub glimpse-${Stage}-android
+      GenerateSecret: false # public mobile client, no secret in the app
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH # dev smoke tests from the CLI; remove before any public release
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # ---------- API ----------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: v1
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref UserPoolClient
+
+  # ---------- Data (design sections 06, 07, 20) ----------
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub glimpse-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1 # memberships by user: USER#{u} / ALBUM#{a}
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      # New Job records (the Outbox) wake the Dispatcher, which sends them to SQS.
+      StreamSpecification:
+        StreamViewType: KEYS_ONLY
+
+  # ---------- Job queue (design sections 04, 18, 20) ----------
+  JobDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub glimpse-${Stage}-jobs-dlq
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub glimpse-${Stage}-jobs
+      VisibilityTimeout: 360 # 6 x worker timeout (60 s), batch size 1, no batching window
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled # photos pin the confirmed VersionId
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          # No noncurrent-version expiry here: a confirmed photo can become a
+          # noncurrent version if its upload URL is reused, and must survive.
+          - Id: abort-incomplete-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  PhotoBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PhotoBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt PhotoBucket.Arn
+              - !Sub ${PhotoBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ---------- Function roles (design section 19: one role per function) ----------
+  # Created only when ExistingLambdaRole is empty. Learner Lab uses LabRole instead.
+  AlbumsRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-table
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !GetAtt Table.Arn
+                  - !Sub ${Table.Arn}/index/*
+              # Leaving an album deletes the member's face reference photo (UC-12).
+              - Sid: OwnReferencesCleanup
+                Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/references/*
+              - Sid: ListReferenceVersions
+                Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt PhotoBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: references/*
+
+  PhotosRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-table-and-originals
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !GetAtt Table.Arn
+                  - !Sub ${Table.Arn}/index/*
+              - Sid: OriginalPhotosOnly
+                Effect: Allow
+                Action:
+                  - s3:PutObject # signs the upload URL
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/originals/*
+
+  FacesRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-faces
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                  - dynamodb:DeleteItem # revoking deletes the member's matches
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt Table.Arn
+              - Sid: References
+                Effect: Allow
+                Action:
+                  - s3:PutObject # signs the reference upload URL
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/references/*
+              - Sid: ListReferenceVersions
+                Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt PhotoBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: references/*
+              - Sid: DisplayUrlsForResults
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/originals/*
+              - Sid: SingleFaceCheck
+                Effect: Allow
+                Action: rekognition:DetectFaces
+                Resource: "*"
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                Resource: !GetAtt Table.Arn
+              - Sid: ConsumeJobQueue
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt JobQueue.Arn
+              - Sid: ReadAndDeletePhotos
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource:
+                  - !Sub ${PhotoBucket.Arn}/originals/*
+                  - !Sub ${PhotoBucket.Arn}/references/*
+              - Sid: ListVersionsForCleanup
+                Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt PhotoBucket.Arn
+              - Sid: ConsentOnlyMatching
+                Effect: Allow
+                Action:
+                  - rekognition:DetectFaces
+                  - rekognition:CompareFaces
+                Resource: "*"
+              # Only to clean up Collections of albums analyzed before consent-only matching.
+              - Sid: LegacyCollectionCleanup
+                Effect: Allow
+                Action:
+                  - rekognition:DeleteCollection
+                  - rekognition:DeleteFaces
+                Resource: !Sub arn:${AWS::Partition}:rekognition:${AWS::Region}:${AWS::AccountId}:collection/glimpse-${Stage}-*
+
+  DispatcherRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-dispatcher
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Scan
+                Resource: !GetAtt Table.Arn
+              - Sid: ReadJobStream
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource: !GetAtt Table.StreamArn
+              - Sid: SendJobs
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt JobQueue.Arn
+
+  # ---------- Functions ----------
+  AlbumsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: albums.handler.handler
+      Description: Albums, invites, joining and leaving
+      Role: !If
+        - CreateRoles
+        - !GetAtt AlbumsRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Environment:
+        Variables:
+          INVITE_LINK_BASE: !Ref InviteLinkBase
+      Events:
+        CreateAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums
+        ListAlbums:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums
+        RenameAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/title
+        GetAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}
+        AlbumActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/activity
+        DeleteAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}
+        CreateInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/invites
+        RevokeInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}/invites/{inviteId}
+        AcceptInvite:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /invitations/accept
+        LeaveAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}/members/me
+
+  PhotosFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: photos.handler.handler
+      Description: Photo upload URL, upload confirmation, list and download
+      Timeout: 30 # complete reads up to 5MB to verify the checksum
+      Role: !If
+        - CreateRoles
+        - !GetAtt PhotosRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Events:
+        CreateUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/uploads
+        CompleteUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/{photoId}/complete
+        ListPhotos:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/photos
+        DownloadPhoto:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/photos/{photoId}/download
+        DeletePhoto:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}/photos/{photoId}
+        SetOrganizeDate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/photos/{photoId}/date
+        RetryAnalysis:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/{photoId}/analysis
+
+  FacesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: faces.handler.handler
+      Description: Face profile (consent, single-face check, revoke) and my-photo search
+      Timeout: 30
+      Role: !If
+        - CreateRoles
+        - !GetAtt FacesRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Events:
+        CreateReferenceUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/face-profile/uploads
+        RegisterProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/face-profile
+        GetProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/face-profile
+        DeleteProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}/face-profile
+        Search:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/searches
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: worker.handler.handler
+      Description: Runs queued Jobs - consent-only face matching, photo/album deletion, profile cleanup
+      # MaximumConcurrency on the queue (5) already caps this function and its
+      # Rekognition calls; reserved concurrency would add nothing to that.
+      Timeout: 60 # design section 20
+      Role: !If
+        - CreateRoles
+        - !GetAtt WorkerRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Environment:
+        Variables:
+          FACE_MATCH_THRESHOLD: !Ref FaceMatchThreshold # matching happens in the worker
+      Events:
+        Jobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt JobQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 5
+
+  DispatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dispatcher.handler.handler
+      Description: Sends Outbox Jobs to SQS, re-sends lost ones, sweeps unconfirmed uploads
+      Timeout: 60
+      Role: !If
+        - CreateRoles
+        - !GetAtt DispatcherRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref JobQueue
+      Events:
+        NewJobs:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt Table.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+            MaximumRetryAttempts: 3 # the one-minute sweep recovers anything missed
+            BisectBatchOnFunctionError: true
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"PK": {"S": [{"prefix": "JOB#"}]}}}}'
+        SweepJobs:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Input: '{"task": "sweepJobs"}'
+        SweepUploads:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 hour)
+            Input: '{"task": "sweepUploads"}'
+
+  AlbumsLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AlbumsFunction}
+      RetentionInDays: 14
+
+  PhotosLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${PhotosFunction}
+      RetentionInDays: 14
+
+  FacesLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${FacesFunction}
+      RetentionInDays: 14
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${WorkerFunction}
+      RetentionInDays: 14
+
+  DispatcherLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${DispatcherFunction}
+      RetentionInDays: 14
+
+  # ---------- Alarms (design section 20) ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: NotifyByEmail
+    Properties:
+      TopicName: !Sub glimpse-${Stage}-alarms
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub glimpse-${Stage}-jobs-dlq-not-empty
+      AlarmDescription: A Job failed every attempt. See docs/operations.md "DLQ".
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  OldestJobAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub glimpse-${Stage}-jobs-delayed
+      AlarmDescription: The oldest queued Job has waited more than 15 minutes.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 900
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  WorkerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub glimpse-${Stage}-lambda-errors
+      AlarmDescription: Worker or Dispatcher invocations failed (timeouts or crashes).
+      Metrics:
+        - Id: total
+          Expression: worker + dispatcher
+          ReturnData: true
+        - Id: worker
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref WorkerFunction
+            Period: 300
+            Stat: Sum
+        - Id: dispatcher
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref DispatcherFunction
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${AWS::StackName}-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers: !If
+        - NotifyByEmail
+        - - Notification:
+              NotificationType: ACTUAL
+              ComparisonOperator: GREATER_THAN
+              Threshold: 80
+              ThresholdType: PERCENTAGE
+            Subscribers:
+              - SubscriptionType: EMAIL
+                Address: !Ref AlarmEmail
+          - Notification:
+              NotificationType: FORECASTED
+              ComparisonOperator: GREATER_THAN
+              Threshold: 100
+              ThresholdType: PERCENTAGE
+            Subscribers:
+              - SubscriptionType: EMAIL
+                Address: !Ref AlarmEmail
+        - !Ref AWS::NoValue
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the app (includes /v1)
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/v1
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  TableName:
+    Value: !Ref Table
+  PhotoBucketName:
+    Value: !Ref PhotoBucket
+  JobQueueUrl:
+    Value: !Ref JobQueue
+  JobDeadLetterQueueUrl:
+    Description: Jobs that failed every attempt; see docs/operations.md
+    Value: !Ref JobDeadLetterQueue
+  DispatcherFunctionName:
+    Description: Invoke with {"task":"sweepJobs"} to re-send pending Jobs at once
+    Value: !Ref DispatcherFunction

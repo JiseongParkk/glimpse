@@ -1,0 +1,6 @@
+# Local and CI test tools. The Lambda runtime already provides boto3,
+# so nothing here is packaged with the functions.
+boto3>=1.36
+moto[dynamodb,s3]>=5.0
+pytest>=8.0
+cfn-lint>=1.0
