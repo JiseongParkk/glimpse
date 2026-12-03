@@ -43,6 +43,7 @@ import com.example.glimpse.data.InviteLinks
 import com.example.glimpse.ui.ActionState
 import com.example.glimpse.ui.GlimpseViewModel
 import com.example.glimpse.ui.InviteState
+import com.example.glimpse.ui.main.RenameAlbumDialog
 import com.example.glimpse.ui.Loadable
 import java.text.ParseException
 import java.text.SimpleDateFormat
@@ -145,6 +146,9 @@ internal fun AlbumSettingsScreen(model: GlimpseViewModel, album: Album, onBack: 
                     )
                 }
                 if (isOwner) {
+                    OutlinedButton(onClick = { model.openRename(album.id) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("앨범 이름 변경")
+                    }
                     InviteSection(model, album, onRevoke = { confirmRevoke = true })
                     Text(stringResource(R.string.delete_album), style = MaterialTheme.typography.titleLarge)
                     Text(stringResource(R.string.delete_album_hint))
@@ -175,6 +179,9 @@ internal fun AlbumSettingsScreen(model: GlimpseViewModel, album: Album, onBack: 
         }
     }
 
+    if (isOwner && model.renameTarget == album.id) {
+        RenameAlbumDialog(album.id, album.title, model.renameState, model::dismissRename, model::renameAlbum)
+    }
     if (confirmLeave) {
         AlertDialog(
             onDismissRequest = { confirmLeave = false },

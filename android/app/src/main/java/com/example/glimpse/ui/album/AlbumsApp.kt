@@ -1,26 +1,23 @@
 package com.example.glimpse.ui.album
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import com.example.glimpse.ui.main.GlassRoot
+import com.example.glimpse.ui.main.UnscaledContent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.glimpse.R
@@ -29,6 +26,7 @@ import com.example.glimpse.data.AlbumPhoto
 import com.example.glimpse.data.GlimpseRepository
 import com.example.glimpse.data.GlimpseServices
 import com.example.glimpse.ui.ActionState
+import com.example.glimpse.ui.DownloadState
 import com.example.glimpse.ui.GlimpseViewModel
 import com.example.glimpse.ui.InviteInbox
 import com.example.glimpse.ui.Loadable
@@ -36,9 +34,6 @@ import com.example.glimpse.ui.auth.AuthFlow
 import com.example.glimpse.ui.main.PreviewApp
 import com.example.glimpse.ui.photo.PhotoPickerScreen
 import com.example.glimpse.ui.photo.RemoteThumbnail
-import java.util.UUID
-
-private const val TITLE_MAX_LENGTH = 50
 
 @Composable
 fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
@@ -67,6 +62,7 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
         return
     }
 
+    val shell = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     val albums = (model.albums as? Loadable.Ready)?.value.orEmpty()
     val selected = albums.firstOrNull { it.id == selectedId }
     val backToList = { route = "list" }
@@ -84,23 +80,20 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
             onLeft = { selectedId = null; route = "list" },
         )
         route == "settings" && model.albums is Loadable.Ready -> LaunchedEffect(Unit) { route = "list" }
-        route == "create" -> CreateAlbumScreen(
-            state = model.createState,
-            isRemote = model.isRemote,
-            onBack = backToList,
-            onCreate = { title, requestId -> model.createAlbum(title, requestId) { route = "list" } },
-        )
         route == "photo" && selected != null -> UploadPhotoScreen(model, selected, onBack = { route = "detail" })
         route == "face" && selected != null -> FaceProfileScreen(model, selected, onBack = { route = "detail" })
-        route == "detail" && selected != null -> AlbumDetailScreen(
-            model = model, album = selected, onBack = backToList, onAddPhoto = { route = "photo" },
-            onSettings = { route = "settings" }, onManageFace = { route = "face" },
-        )
-        else -> AlbumListScreen(
-            model = model,
-            onCreate = { model.resetCreateState(); route = "create" },
-            onOpen = { selectedId = it; route = "detail" },
-        )
+        route == "detail" && selected != null -> GlassRoot {
+            UnscaledContent {
+                AlbumDetailScreen(model = model, album = selected, onBack = backToList,
+                    onAddPhoto = { route = "photo" }, onSettings = { route = "settings" },
+                    onManageFace = { route = "face" })
+            }
+        }
+        else -> shell.SaveableStateProvider("glass-home") {
+            PreviewApp(remote = model,
+                onOpenAlbum = { selectedId = it; route = "detail" },
+                onShareAlbum = { selectedId = it; route = "settings" })
+        }
     }
 }
 
@@ -124,153 +117,6 @@ private fun ErrorWithRetry(message: String, onRetry: () -> Unit) {
 private fun roleLabel(album: Album) =
     stringResource(if (album.role == "OWNER") R.string.album_role_owner else R.string.album_role_member)
 
-@Composable
-private fun AlbumListScreen(model: GlimpseViewModel, onCreate: () -> Unit, onOpen: (String) -> Unit) {
-    val state = model.albums
-    Scaffold { insets ->
-        Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
-            LazyColumn(
-                modifier = Modifier.widthIn(max = 600.dp).fillMaxSize(),
-                contentPadding = PaddingValues(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                item {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineLarge)
-                            Spacer(Modifier.height(8.dp))
-                            Text(stringResource(R.string.tagline), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (model.isRemote) {
-                            TextButton(onClick = model::signOut) { Text(stringResource(R.string.sign_out)) }
-                        }
-                    }
-                }
-                if (!model.isRemote) item { PreviewNotice() }
-                item {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(stringResource(R.string.my_albums), style = MaterialTheme.typography.headlineSmall)
-                        if (state is Loadable.Ready) {
-                            Text(stringResource(R.string.album_count, state.value.size),
-                                style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-                }
-                item {
-                    Button(onClick = onCreate, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.create_album))
-                    }
-                }
-                if (model.isRemote) {
-                    item { JoinWithLinkButton(model) }
-                }
-                when (state) {
-                    Loadable.Loading -> item {
-                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
-                        }
-                    }
-                    is Loadable.Failed -> item { ErrorWithRetry(state.message, model::refreshAlbums) }
-                    is Loadable.Ready -> {
-                        if (state.value.isEmpty()) item { EmptyAlbums() }
-                        items(state.value, key = { it.id }) { album -> AlbumCard(album, onOpen) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmptyAlbums() {
-    Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.albums_empty), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.albums_empty_hint), style = MaterialTheme.typography.bodyMedium)
-        }
-    }
-}
-
-@Composable
-private fun AlbumCard(album: Album, onOpen: (String) -> Unit) {
-    Card(onClick = { onOpen(album.id) }, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Box(Modifier.size(56.dp).background(MaterialTheme.colorScheme.primaryContainer,
-                RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-                Text(album.title.take(1), style = MaterialTheme.typography.headlineSmall)
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(album.title, style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(roleLabel(album), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
-}
-
-@Composable
-private fun CreateAlbumScreen(
-    state: ActionState,
-    isRemote: Boolean,
-    onBack: () -> Unit,
-    onCreate: (title: String, requestId: String) -> Unit,
-) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var discard by rememberSaveable { mutableStateOf(false) }
-    // One ID per draft, so a retried create cannot make a second album.
-    val requestId = rememberSaveable { "album-${UUID.randomUUID()}" }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val busy = state == ActionState.Busy
-    val normalized = title.trim()
-    val valid = normalized.isNotEmpty() && title.length <= TITLE_MAX_LENGTH && !busy
-    val requestBack: () -> Unit = {
-        if (!busy) {
-            if (title.isNotEmpty()) discard = true else onBack()
-        }
-    }
-    val submit = { if (valid) { keyboard?.hide(); onCreate(normalized, requestId) } }
-    BackHandler { requestBack() }
-    if (discard) {
-        AlertDialog(onDismissRequest = { discard = false },
-            title = { Text(stringResource(R.string.discard_album_title)) },
-            text = { Text(stringResource(R.string.discard_album_message)) },
-            confirmButton = { TextButton(onClick = { discard = false; onBack() }) {
-                Text(stringResource(R.string.discard_album))
-            } },
-            dismissButton = { TextButton(onClick = { discard = false }) {
-                Text(stringResource(R.string.keep_editing))
-            } })
-    }
-    Scaffold { insets ->
-        Box(Modifier.fillMaxSize().padding(insets).imePadding(), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                TextButton(onClick = requestBack) { Text(stringResource(R.string.back_to_albums)) }
-                Text(stringResource(R.string.create_album), style = MaterialTheme.typography.headlineMedium)
-                Text(stringResource(R.string.create_album_hint))
-                OutlinedTextField(value = title, onValueChange = { title = it },
-                    modifier = Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.album_name)) },
-                    placeholder = { Text(stringResource(R.string.album_name_example)) }, singleLine = true,
-                    enabled = !busy,
-                    isError = title.length > TITLE_MAX_LENGTH,
-                    supportingText = { Text(stringResource(if (title.length > TITLE_MAX_LENGTH) R.string.album_name_too_long
-                        else R.string.album_name_length, title.length)) },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submit() }))
-                if (!isRemote) PreviewNotice()
-                if (state is ActionState.Failed) Text(state.message, color = MaterialTheme.colorScheme.error)
-                Button(onClick = submit, enabled = valid, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(if (busy) R.string.creating_album else R.string.create_album))
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AlbumDetailScreen(
@@ -288,7 +134,23 @@ private fun AlbumDetailScreen(
     // 0 = all photos, 1 = my photos (S03). Preview mode has no face search.
     var tab by rememberSaveable(album.id) { mutableStateOf(0) }
     var openPhotoId by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
-    Scaffold { insets ->
+    val messages = remember(album.id) { SnackbarHostState() }
+    val savedMessage = stringResource(R.string.download_saved)
+    val download = model.download
+    LaunchedEffect(download) {
+        if (tab == 1 && download is DownloadState.Saved && download.photoId == openPhotoId) {
+            openPhotoId = null
+            messages.showSnackbar(savedMessage)
+        }
+    }
+    val openPhoto: (String) -> Unit = { id ->
+        model.resetDeletePhoto()
+        model.resetDownload()
+        openPhotoId = id
+    }
+
+    Scaffold(containerColor = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground,
+        snackbarHost = { SnackbarHost(messages) }) { insets ->
         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -313,7 +175,7 @@ private fun AlbumDetailScreen(
                     }
                 }
                 if (tab == 1 && model.isRemote) {
-                    MyPhotosTab(model, album, onManageFace)
+                    MyPhotosTab(model, album, onManageFace, openPhoto)
                 } else {
                     model.activity?.let { ActivityCard(it) }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -328,30 +190,7 @@ private fun AlbumDetailScreen(
                         is Loadable.Failed -> ErrorWithRetry(photos.message) { model.loadPhotos(album.id) }
                         is Loadable.Ready ->
                             if (photos.value.isEmpty()) Text(stringResource(R.string.album_no_photos))
-                            else PhotoGrid(photos.value, onOpen = {
-                                openPhotoId = it.id
-                                model.resetDeletePhoto()
-                                model.resetDownload()
-                            })
-                    }
-                    val opened = (photos as? Loadable.Ready)?.value?.firstOrNull { it.id == openPhotoId }
-                    if (opened != null) {
-                        PhotoViewerDialog(
-                            photo = opened,
-                            statusLabel = photoStatusLabel(opened.status),
-                            canRetryAnalysis = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
-                            retryState = model.retryAnalysisState,
-                            onRetryAnalysis = { model.retryAnalysis(album.id, opened.id) },
-                            canDelete = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
-                            deleteState = model.deletePhotoState,
-                            onDelete = { model.deletePhoto(album.id, opened.id) { openPhotoId = null } },
-                            canDownload = model.isRemote,
-                            download = model.download,
-                            onDownload = { model.downloadPhoto(album.id, opened.id) },
-                            onLocationRequested = model::downloadLocationRequested,
-                            onSave = model::saveDownload,
-                            onClose = { openPhotoId = null },
-                        )
+                            else PhotoGrid(photos.value, album, onEdit = { model.editDates(album.id, it) }) { openPhoto(it.id) }
                     }
                 }
                 Button(onClick = onAddPhoto, modifier = Modifier.fillMaxWidth()) {
@@ -363,6 +202,40 @@ private fun AlbumDetailScreen(
                 }
             }
         }
+    }
+
+    model.dateDraft?.takeIf { it.albumId == album.id }?.let { DateEditor(it, model) }
+    openPhotoId?.let { id ->
+        val albumPhoto = (photos as? Loadable.Ready)?.value?.firstOrNull { it.id == id }
+        // A match may be outside the loaded album page. The search API only returns READY photos.
+        val (url, status) = if (tab == 1) {
+            if (model.faceAlbumId != album.id) return@let
+            val found = (model.search as? Loadable.Ready)?.value?.photos?.firstOrNull { it.id == id }
+                ?: return@let
+            found.displayUrl to "READY"
+        } else {
+            if (albumPhoto == null) return@let
+            albumPhoto.displayUrl to albumPhoto.status
+        }
+        val canManage = model.isRemote && (album.role == "OWNER" || albumPhoto?.uploadedByMe == true)
+        PhotoViewerDialog(
+            photoId = id,
+            displayUrl = url,
+            albumPhoto = albumPhoto,
+            statusLabel = photoStatusLabel(status),
+            canRetryAnalysis = canManage && status == "FAILED",
+            retryState = model.retryAnalysisState,
+            onRetryAnalysis = { model.retryAnalysis(album.id, id) },
+            canDelete = canManage,
+            deleteState = model.deletePhotoState,
+            onDelete = { model.deletePhoto(album.id, id) { openPhotoId = null } },
+            canDownload = model.isRemote,
+            download = download,
+            onDownload = { model.downloadPhoto(album.id, id) },
+            onLocationRequested = model::downloadLocationRequested,
+            onSave = model::saveDownload,
+            onClose = { openPhotoId = null },
+        )
     }
 }
 
@@ -379,28 +252,59 @@ private fun photoStatusLabel(status: String) = stringResource(
 )
 
 @Composable
-private fun PhotoGrid(photos: List<AlbumPhoto>, onOpen: (AlbumPhoto) -> Unit) {
+private fun PhotoGrid(photos: List<AlbumPhoto>, album: Album, onEdit: (List<AlbumPhoto>) -> Unit,
+                      onOpen: (AlbumPhoto) -> Unit) {
+    var picking by rememberSaveable(album.id) { mutableStateOf(false) }
+    var selected by rememberSaveable(album.id) { mutableStateOf(arrayListOf<String>()) }
+    val editable = photos.filter { album.role == "OWNER" || it.uploadedByMe }
+    val groups = remember(photos, java.util.TimeZone.getDefault().id) {
+        photoDateGroups(photos)
+    }
     val waiting = photos.count { it.status == "QUEUED" || it.status == "PROCESSING" }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.photo_summary, photos.size, waiting),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        // At most 100 photos per page in M1, so a plain grid inside the scrolling column is enough.
-        photos.chunked(3).forEach { row ->
+        if (editable.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                row.forEach { photo ->
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        RemoteThumbnail(
-                            photoId = photo.id,
-                            url = photo.displayUrl,
-                            contentDescription = stringResource(R.string.album_photo_description),
-                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp))
-                                .clickable { onOpen(photo) },
-                        )
-                        Text(photoStatusLabel(photo.status), style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                OutlinedButton(onClick = { picking = !picking; selected = arrayListOf() }) {
+                    Text(if (picking) "선택 취소" else "날짜 변경")
                 }
-                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                if (picking) {
+                    val targets = editable.filter { it.id in selected }
+                    Button(enabled = targets.isNotEmpty(), onClick = {
+                        onEdit(targets)
+                        picking = false
+                        selected = arrayListOf()
+                    }) { Text("날짜 지정 (${targets.size})") }
+                }
+            }
+        }
+        groups.forEach { (day, group) ->
+            Text(day, style = MaterialTheme.typography.titleMedium)
+            group.chunked(3).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { photo ->
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val allowed = album.role == "OWNER" || photo.uploadedByMe
+                            val action = if (picking) Modifier.toggleable(value = photo.id in selected,
+                                enabled = allowed, role = Role.Checkbox, onValueChange = { checked ->
+                                    selected = ArrayList(if (checked) selected + photo.id else selected - photo.id)
+                                })
+                            else Modifier.clickable { onOpen(photo) }
+                            Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)).then(action)) {
+                                RemoteThumbnail(photoId = photo.id, url = photo.displayUrl,
+                                    contentDescription = stringResource(R.string.album_photo_description),
+                                    modifier = Modifier.fillMaxSize())
+                                if (picking) Surface(modifier = Modifier.align(Alignment.TopEnd)) {
+                                    Checkbox(checked = photo.id in selected, onCheckedChange = null, enabled = allowed)
+                                }
+                            }
+                            Text(photoStatusLabel(photo.status), style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                }
             }
         }
     }
