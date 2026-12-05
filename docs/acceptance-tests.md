@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 서버 단위 시험 | `backend/tests`, moto로 DynamoDB·S3·SQS, Rekognition·Cognito는 가짜 객체 | 99개 통과 |
 | 앱 단위 시험 | `android/app/src/test`, 가짜 HTTP로 API·인증·업로드 순서·원본 체크섬·앨범 현황 규칙 | 56개 통과 |
-| 앱 UI 자동 시험 | `android/app/src/androidTest`, API 37 에뮬레이터 | 7개 중 4개 통과. `AlbumsFlowTest` 3개는 시험 화면이 뜨자마자 멈춰("No compose hierarchies found") 실패한다. 통합 브랜치 코드에서도 똑같이 실패해 최근 변경 때문은 아니며, 원인은 미확인이다(2026-11-28). 같은 흐름은 에뮬레이터에서 손으로 확인했다 |
+| 앱 UI 자동 시험 | `android/app/src/androidTest`, API 37 에뮬레이터 | 7개 통과(2026-12-01, `feature/consent-matching`, 새로 부팅한 에뮬레이터). 2026-11-28에는 `AlbumsFlowTest` 3개가 "No compose hierarchies found"로 실패했으나 새로 부팅한 뒤 재현되지 않았다. 당시 에뮬레이터 상태 때문으로 보이며 정확한 원인은 확인하지 못했다 |
 | 배포 smoke test | `infra/smoke_test.py --verify-cleanup glimpse-dev`, 실제 API·Cognito·Worker·S3·Rekognition | 44/44 통과 |
 | 앱 수동 확인 | API 37 에뮬레이터, 테스트 계정, 사람이 없는 테스트 사진 | 아래 표에 기록 |
 
