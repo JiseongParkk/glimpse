@@ -94,3 +94,19 @@ def test_pagination_returns_every_album_once(aws):
         if not token:
             break
     assert sorted(seen) == sorted(created)
+
+
+def test_rename_accepts_mixed_titles_and_preserves_create_retries(aws):
+    status, album = create(title="  전주 Trip 2026  ")
+    assert status == 202
+    path = {"albumId": album["albumId"]}
+    route = "PUT /albums/{albumId}/title"
+    for title in ("Trip", "2027", "전주 Trip 2027", "전주 Trip 2027"):
+        assert call(handler, route, path=path, body={"title": " " + title + " "}) == (
+            200, {**path, "title": title})
+        assert call(handler, "GET /albums/{albumId}", path=path)[1]["title"] == title
+    assert create(title="전주 Trip 2026") == (202, album)
+    assert create(title="전주 Trip 2027")[0] == 409
+    for invalid in ("  ", "가" * 51, 123):
+        assert call(handler, route, path=path, body={"title": invalid})[0] == 400
+    assert call(handler, "GET /albums")[1]["items"][0]["title"] == "전주 Trip 2027"

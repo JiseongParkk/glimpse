@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.glimpse.ui.photo.RemoteThumbnail
 import com.example.glimpse.R
 import com.example.glimpse.ui.theme.Danger
 import com.example.glimpse.ui.theme.TextPrimary
@@ -35,14 +37,18 @@ import com.example.glimpse.ui.theme.TextPrimary
 // ---------- Home (mockup: 홈) ----------
 
 @Composable
-fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit) {
+fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit,
+            preview: Boolean, overviewReady: Boolean, overviewError: Boolean, onRetry: () -> Unit,
+            onOpenAlbum: (String) -> Unit) {
     val allPhotos = albums.flatMap { it.photos }
     val cal = java.util.Calendar.getInstance()
     // The last six months, ending with the current month (for example 7월 to 12월 in December).
-    val thisMonth = cal.get(java.util.Calendar.MONTH) + 1
-    val monthly = (5 downTo 0)
-        .map { back -> ((thisMonth - 1 - back + 12) % 12) + 1 }
-        .map { m -> "${m}월" to allPhotos.count { it.month == m } }
+    val monthly = (5 downTo 0).map { back ->
+        val month = (cal.clone() as java.util.Calendar).apply { add(java.util.Calendar.MONTH, -back) }
+        val index = month.get(java.util.Calendar.MONTH) + 1
+        val prefix = java.lang.String.format(java.util.Locale.US, "%04d-%02d", month.get(java.util.Calendar.YEAR), index)
+        "${index}월" to allPhotos.count { it.day.startsWith(prefix) }
+    }
     val week = listOf("일", "월", "화", "수", "목", "금", "토")
     val dateText = "${cal.get(java.util.Calendar.MONTH) + 1}월 " +
         "${cal.get(java.util.Calendar.DAY_OF_MONTH)}일 " +
@@ -65,7 +71,12 @@ fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit)
             }
             Avatar(name = "나", size = 34, photo = photo, onClick = onProfile)
         }
-        PreviewNotice(stringResource(R.string.albums_preview_notice))
+        if (preview) PreviewNotice(stringResource(R.string.albums_preview_notice))
+        if (!overviewReady) {
+            Text(if (overviewError) "앨범 통계를 불러오지 못했어요." else "앨범 통계를 불러오는 중이에요.", color = TextPrimary)
+            if (overviewError) RaisedButton("다시 시도", onRetry)
+            return@Column
+        }
         RaisedCard(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -101,9 +112,14 @@ fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit)
         }
         SectionTitle("최근 추억")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            repeat(3) {
-                GlassSurface(Modifier.weight(1f).height(72.dp), radius = 14.dp) {}
+            val recent = albums.flatMap { album -> album.photos.map { album.id to it } }
+                .sortedByDescending { it.second.day }.take(3)
+            recent.forEach { (albumId, image) ->
+                GlassSurface(Modifier.weight(1f).height(72.dp).clickable { onOpenAlbum(albumId) }, radius = 14.dp) {
+                    RemoteThumbnail(image.label, image.url, "최근 사진", Modifier.fillMaxSize())
+                }
             }
+            repeat(3 - recent.size) { GlassSurface(Modifier.weight(1f).height(72.dp), radius = 14.dp) {} }
         }
     }
 }
@@ -119,7 +135,8 @@ fun PreviewNotice(text: String) {
 // ---------- Albums (mockup: 앨범) ----------
 
 @Composable
-fun AlbumsTab(albums: List<DemoAlbum>, onOpen: (Int) -> Unit, onAdd: () -> Unit) {
+fun AlbumsTab(albums: List<DemoAlbum>, onOpen: (String) -> Unit, onAdd: () -> Unit,
+              loading: Boolean, error: String?, tools: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
@@ -133,7 +150,10 @@ fun AlbumsTab(albums: List<DemoAlbum>, onOpen: (Int) -> Unit, onAdd: () -> Unit)
             Spacer(Modifier.weight(1f))
             RaisedButton("+ 새 앨범", onAdd, compact = true)
         }
-        if (albums.isEmpty()) {
+        tools()
+        if (loading) Text("앨범을 불러오는 중이에요.", color = TextMuted)
+        else if (error != null) Text(error, color = Danger)
+        else if (albums.isEmpty()) {
             Text("아직 앨범이 없어요. 새 앨범을 만들어 보세요.", fontSize = 12.sp, color = TextMuted)
         } else {
             RaisedCard(Modifier.fillMaxWidth()) {
@@ -159,7 +179,7 @@ fun AlbumsTab(albums: List<DemoAlbum>, onOpen: (Int) -> Unit, onAdd: () -> Unit)
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "사진 ${album.photos.size}장 · 멤버 ${album.members}명",
+                                    if (album.members == null) "앨범 열기" else "사진 ${album.photos.size}장 · 멤버 ${album.members}명",
                                     fontSize = 11.sp,
                                     color = TextMuted,
                                 )
@@ -174,7 +194,24 @@ fun AlbumsTab(albums: List<DemoAlbum>, onOpen: (Int) -> Unit, onAdd: () -> Unit)
 }
 
 @Composable
-fun AlbumDetailScreen(album: DemoAlbum, onBack: () -> Unit, onShare: () -> Unit, onAddPhoto: () -> Unit) {
+internal fun PreviewAlbumSettings(album: DemoAlbum, onBack: () -> Unit, onRename: (String) -> Unit) {
+    var editing by rememberSaveable(album.id) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScreenHeader(stringResource(R.string.album_settings), onBack)
+        Text(album.title, color = TextPrimary)
+        RaisedButton("앨범 이름 변경", { editing = true }, compact = true)
+    }
+    if (editing) {
+        RenameAlbumDialog(album.id, album.title, onDismiss = { editing = false }, onSave = {
+            onRename(it)
+            editing = false
+        })
+    }
+}
+
+@Composable
+fun AlbumDetailScreen(album: DemoAlbum, onBack: () -> Unit, onShare: () -> Unit,
+                      onAddPhoto: () -> Unit, onSettings: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
@@ -184,6 +221,7 @@ fun AlbumDetailScreen(album: DemoAlbum, onBack: () -> Unit, onShare: () -> Unit,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ScreenHeader(album.title, onBack)
+        RaisedButton(stringResource(R.string.album_settings), onSettings, primary = false, compact = true)
         RaisedCard(Modifier.fillMaxWidth()) {
             Text(
                 "멤버 ${album.members}명 · 사진 ${album.photos.size}장",
@@ -260,7 +298,7 @@ fun NotificationsTab(
 // ---------- Friend search (mockup: 친구 추가) ----------
 
 @Composable
-fun FriendSearchScreen(onBack: () -> Unit) {
+fun FriendSearchScreen(onBack: () -> Unit, onAlbumInvite: (() -> Unit)? = null) {
     var query by remember { mutableStateOf("") }
     val sent = remember { mutableStateListOf<String>() }
     val results = DemoUsers.filter { query.isNotBlank() && it.contains(query.trim(), ignoreCase = true) }
@@ -273,6 +311,10 @@ fun FriendSearchScreen(onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ScreenHeader("친구 추가", onBack)
+        if (onAlbumInvite != null) {
+            Text("앨범 초대 링크로 친구를 초대하거나 참여할 수 있어요.", color = TextMuted)
+            RaisedButton("앨범 초대 · 참여", onAlbumInvite)
+        }
         GlassField(value = query, onValueChange = { query = it }, placeholder = "닉네임을 입력하세요")
         if (query.isBlank()) {
             Text("닉네임으로 친구를 찾아보세요.", fontSize = 12.sp, color = TextMuted)
@@ -359,13 +401,13 @@ fun FriendsTab(friends: List<String>, onInvite: () -> Unit, onShare: () -> Unit)
 }
 
 @Composable
-fun ShareScreen(friends: List<String>, albums: List<DemoAlbum>, presetAlbumId: Int?, onBack: () -> Unit) {
-    var mode by rememberSaveable { mutableIntStateOf(if (presetAlbumId != null && presetAlbumId >= 0) 1 else 0) }
-    var albumId by remember { mutableIntStateOf(presetAlbumId ?: -1) }
+fun ShareScreen(friends: List<String>, albums: List<DemoAlbum>, presetAlbumId: String?, onBack: () -> Unit) {
+    var mode by rememberSaveable { mutableIntStateOf(if (presetAlbumId != null) 1 else 0) }
+    var albumId by remember { mutableStateOf(presetAlbumId) }
     val picked = remember { mutableStateListOf<String>() }
     val chosenFriends = remember { mutableStateListOf<String>() }
     var sharedOnce by remember { mutableStateOf(false) }
-    val canShare = chosenFriends.isNotEmpty() && (if (mode == 0) picked.isNotEmpty() else albumId >= 0)
+    val canShare = chosenFriends.isNotEmpty() && (if (mode == 0) picked.isNotEmpty() else albumId != null)
 
     Column(
         Modifier.fillMaxSize().padding(horizontal = 14.dp).padding(top = 8.dp, bottom = 16.dp),
@@ -511,7 +553,8 @@ fun ShareScreen(friends: List<String>, albums: List<DemoAlbum>, presetAlbumId: I
 // ---------- Profile (mockup: 내 정보) ----------
 
 @Composable
-fun ProfileTab(photo: ImageBitmap?, onPhotoClick: () -> Unit, onEdit: () -> Unit, onPassword: () -> Unit) {
+fun ProfileTab(photo: ImageBitmap?, onPhotoClick: () -> Unit, onEdit: () -> Unit, onPassword: () -> Unit,
+               account: String?, nickname: String, onLogout: (() -> Unit)?) {
     var dialog by remember { mutableStateOf("") }
 
     Column(
@@ -545,8 +588,8 @@ fun ProfileTab(photo: ImageBitmap?, onPhotoClick: () -> Unit, onEdit: () -> Unit
                         LineIconView(LineIcon.Camera, TextPrimary, size = 13.dp)
                     }
                 }
-                Text("나", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                Text("user@example.com", fontSize = 12.sp, color = TextMuted)
+                Text(nickname, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Text(account ?: "user@example.com", fontSize = 12.sp, color = TextMuted)
             }
         }
         RaisedCard(Modifier.fillMaxWidth()) {
@@ -567,10 +610,14 @@ fun ProfileTab(photo: ImageBitmap?, onPhotoClick: () -> Unit, onEdit: () -> Unit
         AlertDialog(
             onDismissRequest = { dialog = "" },
             title = { Text(if (isLogout) "로그아웃할까요?" else "정말 탈퇴할까요?") },
-            text = { Text("미리보기에서는 실제로 처리되지 않아요. 서버를 연결하면 동작합니다.") },
+            text = { Text(when {
+                account == null -> "미리보기에서는 실제로 처리되지 않아요."
+                isLogout -> "현재 계정에서 로그아웃합니다."
+                else -> "현재 버전은 앱에서 계정 탈퇴를 지원하지 않아요."
+            }) },
             confirmButton = {
-                TextButton(onClick = { dialog = "" }) {
-                    Text(if (isLogout) "로그아웃" else "탈퇴", color = Danger)
+                TextButton(onClick = { dialog = ""; if (isLogout) onLogout?.invoke() }) {
+                    Text(if (isLogout) "로그아웃" else if (account != null) "확인" else "탈퇴", color = Danger)
                 }
             },
             dismissButton = { TextButton(onClick = { dialog = "" }) { Text("취소") } },
@@ -616,9 +663,9 @@ private fun ProfileMenuRow(
 // ---------- Edit profile & password (sub-screens of 내 정보) ----------
 
 @Composable
-fun EditProfileScreen(photo: ImageBitmap?, onBack: () -> Unit) {
-    var nickname by remember { mutableStateOf("나") }
-    var saved by remember { mutableStateOf(false) }
+fun EditProfileScreen(photo: ImageBitmap?, onBack: () -> Unit, account: String?, initialName: String, onSave: (String) -> Unit) {
+    val nickname = rememberTextFieldState(initialText = initialName)
+    var lastSaved by remember { mutableStateOf<String?>(null) }
     Column(
         Modifier
             .fillMaxSize()
@@ -631,20 +678,20 @@ fun EditProfileScreen(photo: ImageBitmap?, onBack: () -> Unit) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             Avatar(name = "나", size = 76, photo = photo)
         }
-        GlassField(
-            value = nickname,
-            onValueChange = { nickname = it; saved = false },
-            placeholder = "닉네임",
-        )
+        GlassNameField(nickname, label = "닉네임")
         RaisedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("이메일", fontSize = 11.sp, color = TextMuted)
-                Text("user@example.com", fontSize = 14.sp, color = TextPrimary)
+                Text(account ?: "user@example.com", fontSize = 14.sp, color = TextPrimary)
             }
         }
-        RaisedButton("저장", { saved = true }, Modifier.fillMaxWidth(), enabled = nickname.isNotBlank())
-        if (saved) {
-            Text("미리보기: 서버를 연결하면 저장됩니다.", fontSize = 11.sp, color = TextMuted)
+        RaisedButton("저장", {
+            val entered = nickname.text.toString()
+            onSave(entered.trim())
+            lastSaved = entered
+        }, Modifier.fillMaxWidth(), enabled = nickname.text.isNotBlank())
+        if (lastSaved == nickname.text.toString()) {
+            Text("현재 세션에 표시할 이름을 저장했어요.", fontSize = 11.sp, color = TextMuted)
         }
     }
 }

@@ -23,20 +23,32 @@ class GlimpseApi(
         call("POST", "/albums", JSONObject().put("title", title).put("requestId", requestId))
             .getString("albumId")
 
+    fun renameAlbum(albumId: String, title: String): String =
+        call("PUT", "/albums/${segment(albumId)}/title", JSONObject().put("title", title)).getString("title")
+
     fun listPhotos(albumId: String): List<AlbumPhoto> {
-        val items = call("GET", "/albums/${segment(albumId)}/photos?limit=100").optJSONArray("items")
-            ?: return emptyList()
-        return (0 until items.length()).map { index ->
-            val item = items.getJSONObject(index)
-            AlbumPhoto(
-                item.getString("photoId"),
-                item.getString("status"),
-                item.getString("createdAt"),
-                item.getString("displayUrl"),
-                item.optBoolean("uploadedByMe", false),
-                if (item.isNull("uploaderName")) null else item.optString("uploaderName").ifBlank { null },
-            )
-        }
+        val path = "/albums/${segment(albumId)}/photos?limit=100"
+        val photos = linkedMapOf<String, AlbumPhoto>()
+        var cursor: String? = null
+        do {
+            val page = call("GET", path + (cursor?.let { "&nextToken=${segment(it)}" } ?: ""))
+            val items = page.optJSONArray("items") ?: org.json.JSONArray()
+            for (index in 0 until items.length()) {
+                val item = items.getJSONObject(index)
+                val id = item.getString("photoId")
+                photos[id] = AlbumPhoto(id, item.getString("status"), item.getString("createdAt"),
+                    item.getString("displayUrl"), item.optBoolean("uploadedByMe", false),
+                    if (item.isNull("uploaderName")) null else item.getString("uploaderName"),
+                    if (item.isNull("organizeDate")) null else item.getString("organizeDate"))
+            }
+            cursor = if (page.isNull("nextToken")) null else page.getString("nextToken").ifEmpty { null }
+        } while (cursor != null)
+        return photos.values.toList()
+    }
+
+    fun setPhotoDate(albumId: String, photoId: String, day: String?) {
+        call("PUT", "/albums/${segment(albumId)}/photos/${segment(photoId)}/date",
+            JSONObject().put("organizeDate", day ?: JSONObject.NULL))
     }
 
     fun downloadTicket(albumId: String, photoId: String): DownloadTicket {

@@ -12,6 +12,7 @@ import base64
 import binascii
 import hashlib
 import uuid
+from datetime import date
 
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -291,6 +292,7 @@ def list_photos(request):
             "photoId": photo["photoId"],
             "status": photo["status"],
             "createdAt": photo["createdAt"],
+            "organizeDate": photo.get("organizeDate"),
             "displayUrl": _presigned_get(photo),
             "uploadedByMe": photo.get("uploaderId") == user_id,
             # None when the uploader's name is unknown (joined before names were kept).
@@ -301,6 +303,52 @@ def list_photos(request):
     ]
     last_key = response.get("LastEvaluatedKey")
     return 200, {"items": items, "nextToken": encode_cursor(last_key) if last_key else None}
+
+
+def set_organize_date(request):
+    album_id = request.path_id("albumId")
+    photo_id = request.path_id("photoId")
+    user_id = request.user_id
+    _, member = require_member(album_id, user_id)
+    photo = _get_photo(album_id, photo_id)
+    if not photo or photo.get("status") not in VISIBLE_STATUSES:
+        raise not_found()
+    if member.get("role") != "OWNER" and photo.get("uploaderId") != user_id:
+        raise ApiError(403, "FORBIDDEN", "올린 사람이나 앨범 소유자만 날짜를 변경할 수 있습니다.")
+    data = request.json()
+    if "organizeDate" not in data:
+        raise bad_request("INVALID_DATE", "정리 날짜를 입력해 주세요.")
+    value = data["organizeDate"]
+    if value is not None:
+        try:
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise bad_request("INVALID_DATE", "날짜는 YYYY-MM-DD 형식이어야 합니다.")
+
+    values = {f":s{i}": status for i, status in enumerate(sorted(VISIBLE_STATUSES))}
+    visible = "#s IN (" + ", ".join(values) + ")"
+    if value is not None:
+        values[":day"] = value
+    pk = keys.album_pk(album_id)
+    # Check membership and the active album again in the same write as the metadata change.
+    def active(sk):
+        return {"ConditionCheck": {"TableName": table_name(), "Key": to_ddb({"PK": pk, "SK": sk}),
+                                  "ConditionExpression": "#s = :a", "ExpressionAttributeNames": {"#s": "status"},
+                                  "ExpressionAttributeValues": to_ddb({":a": "ACTIVE"})}}
+    try:
+        dynamodb().transact_write_items(TransactItems=[
+            active(keys.META), active(keys.member_sk(user_id)),
+            {"Update": {"TableName": table_name(), "Key": to_ddb(_photo_key(album_id, photo_id)),
+                        "UpdateExpression": "REMOVE organizeDate" if value is None else "SET organizeDate = :day",
+                        "ConditionExpression": visible, "ExpressionAttributeNames": {"#s": "status"},
+                        "ExpressionAttributeValues": to_ddb(values)}},
+        ])
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        raise ApiError(409, "CONFLICT", "앨범이나 사진 상태가 변경됐어요. 새로고침해 주세요.", retryable=True)
+    return 200, {"photoId": photo_id, "organizeDate": value}
 
 
 def download_photo(request):
@@ -422,6 +470,7 @@ handler = make_handler({
     "POST /albums/{albumId}/photos/uploads": create_upload,
     "POST /albums/{albumId}/photos/{photoId}/complete": complete_upload,
     "GET /albums/{albumId}/photos": list_photos,
+    "PUT /albums/{albumId}/photos/{photoId}/date": set_organize_date,
     "GET /albums/{albumId}/photos/{photoId}/download": download_photo,
     "DELETE /albums/{albumId}/photos/{photoId}": delete_photo,
     "POST /albums/{albumId}/photos/{photoId}/analysis": retry_analysis,

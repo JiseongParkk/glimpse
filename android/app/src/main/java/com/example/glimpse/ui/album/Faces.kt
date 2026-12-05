@@ -3,8 +3,12 @@ package com.example.glimpse.ui.album
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,7 +69,12 @@ import kotlinx.coroutines.withContext
 
 /** "내 사진" tab of the album screen (S03): prompt to register, or search results (SD-05). */
 @Composable
-internal fun MyPhotosTab(model: GlimpseViewModel, album: Album, onManageFace: () -> Unit) {
+internal fun MyPhotosTab(
+    model: GlimpseViewModel,
+    album: Album,
+    onManageFace: () -> Unit,
+    onOpen: (String) -> Unit,
+) {
     LaunchedEffect(album.id) {
         if (model.faceAlbumId != album.id) model.openFace(album.id)
     }
@@ -89,14 +98,14 @@ internal fun MyPhotosTab(model: GlimpseViewModel, album: Album, onManageFace: ()
         } else {
             // First visit to the tab runs the search; later visits keep the last result.
             LaunchedEffect(album.id) { if (model.search == null) model.searchMyPhotos(album.id) }
-            SearchResults(model, album)
+            SearchResults(model, album, onOpen)
             TextButton(onClick = onManageFace) { Text(stringResource(R.string.manage_face)) }
         }
     }
 }
 
 @Composable
-private fun SearchResults(model: GlimpseViewModel, album: Album) {
+private fun SearchResults(model: GlimpseViewModel, album: Album, onOpen: (String) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(R.string.my_photos_found_title), style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.weight(1f))
@@ -123,7 +132,7 @@ private fun SearchResults(model: GlimpseViewModel, album: Album) {
             } else {
                 Text(stringResource(R.string.search_result_count, result.photos.size),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FoundGrid(result.photos)
+                SelectableResults(model, album.id, result.photos, onOpen)
             }
         }
     }
@@ -137,18 +146,66 @@ private fun Notice(text: String) {
 }
 
 @Composable
-private fun FoundGrid(photos: List<FoundPhoto>) {
+private fun SelectableResults(model: GlimpseViewModel, albumId: String, photos: List<FoundPhoto>, onOpen: (String) -> Unit) {
+    var selecting by rememberSaveable(albumId) { mutableStateOf(false) }
+    var selected by rememberSaveable(albumId) { mutableStateOf(arrayListOf<String>()) }
+    var pending by rememberSaveable(albumId) { mutableStateOf(arrayListOf<String>()) }
+    val resolver = LocalContext.current.applicationContext.contentResolver
+    val ids = photos.map { it.id }.distinct()
+    val selectedIds = selected.intersect(ids.toSet())
+    val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) model.saveOriginals(albumId, pending) { writeOriginalToFolder(resolver, tree, it) }
+        pending = arrayListOf()
+    }
+    val progress = model.batchSave?.takeIf { it.albumId == albumId }
+    val enabled = model.batchSave?.busy != true && pending.isEmpty()
+    fun chooseFolder(targets: Collection<String>) {
+        pending = ArrayList(targets)
+        folder.launch(null)
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(enabled = enabled, onClick = {
+            selecting = !selecting
+            selected = arrayListOf()
+        }) { Text(if (selecting) "선택 취소" else "여러 장 선택") }
+        OutlinedButton(onClick = { chooseFolder(ids) }, enabled = enabled) { Text("전체 저장 (${ids.size})") }
+    }
+    if (selecting) {
+        Button(onClick = { chooseFolder(selectedIds) }, enabled = enabled && selectedIds.isNotEmpty()) {
+            Text("선택 저장 (${selectedIds.size})")
+        }
+    }
+    progress?.let {
+        Text(if (it.busy) "원본 저장 중 ${it.finished}/${it.total}" else "저장 완료 ${it.saved}장 · 실패 ${it.failedIds.size}장")
+        val failed = it.failedIds.intersect(ids.toSet())
+        if (!it.busy && failed.isNotEmpty()) {
+            TextButton(enabled = enabled, onClick = { chooseFolder(failed) }) { Text("실패한 사진 다시 저장") }
+        }
+    }
+    FoundGrid(photos, selecting, selectedIds, onOpen) { id ->
+        selected = ArrayList(if (id in selectedIds) selectedIds - id else selectedIds + id)
+    }
+}
+
+@Composable
+private fun FoundGrid(photos: List<FoundPhoto>, selecting: Boolean, selected: Set<String>,
+                      onOpen: (String) -> Unit, onToggle: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Ordered by similarity; the value itself is a ranking, not a probability (section 01).
         photos.chunked(3).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEach { photo ->
-                    RemoteThumbnail(
-                        photoId = photo.id,
-                        url = photo.displayUrl,
-                        contentDescription = stringResource(R.string.album_photo_description),
-                        modifier = Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(12.dp)),
-                    )
+                    val action = if (selecting) Modifier.toggleable(value = photo.id in selected,
+                        role = Role.Checkbox, onValueChange = { onToggle(photo.id) })
+                    else Modifier.clickable { onOpen(photo.id) }
+                    Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).then(action)) {
+                        RemoteThumbnail(photoId = photo.id, url = photo.displayUrl,
+                            contentDescription = stringResource(R.string.album_photo_description),
+                            modifier = Modifier.fillMaxSize())
+                        if (selecting) Surface(modifier = Modifier.align(Alignment.TopEnd)) {
+                            Checkbox(checked = photo.id in selected, onCheckedChange = null)
+                        }
+                    }
                 }
                 repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
             }
