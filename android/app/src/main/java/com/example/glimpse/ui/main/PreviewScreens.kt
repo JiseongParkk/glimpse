@@ -1,10 +1,5 @@
 package com.example.glimpse.ui.main
 
-import android.content.Context
-import android.graphics.BitmapFactory
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,18 +19,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.glimpse.R
 import com.example.glimpse.ui.theme.Danger
 import com.example.glimpse.ui.theme.TextPrimary
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 // Every screen sits on the GlassRoot wallpaper. Cards and buttons are glass surfaces,
 // so there are no solid panels. Bottom padding keeps content clear of the glass tab bar.
@@ -45,8 +37,12 @@ import kotlinx.coroutines.withContext
 @Composable
 fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit) {
     val allPhotos = albums.flatMap { it.photos }
-    val monthly = listOf(6, 7, 8, 9, 10, 11).map { m -> "${m}월" to allPhotos.count { it.month == m } }
     val cal = java.util.Calendar.getInstance()
+    // The last six months, ending with the current month (for example 7월 to 12월 in December).
+    val thisMonth = cal.get(java.util.Calendar.MONTH) + 1
+    val monthly = (5 downTo 0)
+        .map { back -> ((thisMonth - 1 - back + 12) % 12) + 1 }
+        .map { m -> "${m}월" to allPhotos.count { it.month == m } }
     val week = listOf("일", "월", "화", "수", "목", "금", "토")
     val dateText = "${cal.get(java.util.Calendar.MONTH) + 1}월 " +
         "${cal.get(java.util.Calendar.DAY_OF_MONTH)}일 " +
@@ -69,6 +65,7 @@ fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit)
             }
             Avatar(name = "나", size = 34, photo = photo, onClick = onProfile)
         }
+        PreviewNotice(stringResource(R.string.albums_preview_notice))
         RaisedCard(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -98,7 +95,7 @@ fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit)
                 Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("월별 사진", fontSize = 12.sp, color = TextMuted)
+                SectionTitle("월별 사진", "최근 6개월")
                 BarChart(monthly)
             }
         }
@@ -111,6 +108,14 @@ fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit)
     }
 }
 
+/** Small note that this is preview mode: nothing here is saved to a server. */
+@Composable
+fun PreviewNotice(text: String) {
+    RaisedCard(Modifier.fillMaxWidth()) {
+        Text(text, fontSize = 10.5.sp, color = TextPrimary, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+    }
+}
+
 // ---------- Albums (mockup: 앨범) ----------
 
 @Composable
@@ -118,6 +123,7 @@ fun AlbumsTab(albums: List<DemoAlbum>, onOpen: (Int) -> Unit, onAdd: () -> Unit)
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
             .padding(top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -190,6 +196,7 @@ fun AlbumDetailScreen(album: DemoAlbum, onBack: () -> Unit, onShare: () -> Unit,
             RaisedButton("추억 공유", onShare, Modifier.weight(1f))
             RaisedButton("사진 추가", onAddPhoto, Modifier.weight(1f), primary = false)
         }
+        PreviewNotice(stringResource(R.string.album_preview_hint))
         SectionTitle("최근 사진")
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             repeat(2) {
@@ -218,6 +225,7 @@ fun NotificationsTab(
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
             .padding(top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -259,6 +267,7 @@ fun FriendSearchScreen(onBack: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
             .padding(top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -311,6 +320,7 @@ fun FriendsTab(friends: List<String>, onInvite: () -> Unit, onShare: () -> Unit)
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
             .padding(top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -500,16 +510,6 @@ fun ShareScreen(friends: List<String>, albums: List<DemoAlbum>, presetAlbumId: I
 
 // ---------- Profile (mockup: 내 정보) ----------
 
-/** Reads an image from the phone, smaller so it uses less memory. Returns null on failure. */
-internal fun loadSquarePhoto(context: Context, uri: Uri): ImageBitmap? = try {
-    val options = BitmapFactory.Options().apply { inSampleSize = 4 }
-    context.contentResolver.openInputStream(uri)?.use { stream ->
-        BitmapFactory.decodeStream(stream, null, options)?.asImageBitmap()
-    }
-} catch (e: Exception) {
-    null
-}
-
 @Composable
 fun ProfileTab(photo: ImageBitmap?, onPhotoClick: () -> Unit, onEdit: () -> Unit, onPassword: () -> Unit) {
     var dialog by remember { mutableStateOf("") }
@@ -622,6 +622,7 @@ fun EditProfileScreen(photo: ImageBitmap?, onBack: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
             .padding(top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -658,6 +659,7 @@ fun ChangePasswordScreen(onBack: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)
             .padding(top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
