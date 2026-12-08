@@ -209,10 +209,37 @@ class GlimpseApi(
         val items = json.optJSONArray("items")
         val photos = if (items == null) emptyList() else (0 until items.length()).map { index ->
             val item = items.getJSONObject(index)
-            FoundPhoto(item.getString("photoId"), item.optDouble("similarity", 0.0), item.getString("displayUrl"))
+            FoundPhoto(
+                id = item.getString("photoId"),
+                similarity = if (item.isNull("similarity")) null else item.getDouble("similarity"),
+                displayUrl = item.getString("displayUrl"),
+                confirmed = item.optBoolean("confirmed", false),
+            )
         }
-        return SearchResult(photos, json.optBoolean("truncated", false), json.optInt("pendingCount", 0))
+        val found = json.optJSONArray("candidates")
+        val candidates = if (found == null) emptyList() else (0 until found.length()).map { index ->
+            val item = found.getJSONObject(index)
+            val box = item.optJSONObject("faceBox")?.let {
+                MatchedFace(it.optDouble("left").toFloat(), it.optDouble("top").toFloat(),
+                    it.optDouble("width").toFloat(), it.optDouble("height").toFloat())
+            }?.takeIf { listOf(it.left, it.top, it.width, it.height).none(Float::isNaN) }
+            CandidatePhoto(item.getString("photoId"), item.getString("displayUrl"), box)
+        }
+        return SearchResult(
+            photos = photos,
+            truncated = json.optBoolean("truncated", false),
+            pendingCount = json.optInt("pendingCount", 0),
+            candidates = candidates,
+            candidateCount = json.optInt("candidateCount", candidates.size),
+        )
     }
+
+    /** Confirm or reject a candidate, add a photo by hand (CONFIRMED), or undo (null). Returns "in my photos". */
+    fun decideMatch(albumId: String, photoId: String, decision: MatchDecision?): Boolean =
+        call(
+            "PUT", "/albums/${segment(albumId)}/face-profile/matches/${segment(photoId)}",
+            JSONObject().put("decision", decision?.name ?: JSONObject.NULL),
+        ).optBoolean("inMyPhotos", false)
 
     private fun parseProfile(json: JSONObject) = FaceProfile(
         status = json.optString("status", "NONE"),

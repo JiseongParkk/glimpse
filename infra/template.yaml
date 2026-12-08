@@ -32,6 +32,15 @@ Parameters:
     Description: >
       Rekognition similarity cut-off for "my photos". 90/95/99 are candidates to
       tune with the consented test set (design section 21); not a probability.
+  FaceCandidateThreshold:
+    Type: Number
+    Default: 80
+    MinValue: 50
+    MaxValue: 99
+    Description: >
+      Lower edge of the "is this you?" band (issue #22). Photos scoring from
+      here up to FaceMatchThreshold are shown as candidates for the member to
+      confirm or reject; below it nothing is shown.
   AlarmEmail:
     Type: String
     Default: ""
@@ -69,6 +78,9 @@ Globals:
         BUCKET_NAME: !Ref PhotoBucket
         COLLECTION_PREFIX: !Sub glimpse-${Stage}
         LOG_LEVEL: INFO
+        # Worker stores scores, search/activity split them into "mine" and candidates.
+        FACE_MATCH_THRESHOLD: !Ref FaceMatchThreshold
+        FACE_CANDIDATE_THRESHOLD: !Ref FaceCandidateThreshold
 
 Resources:
   # ---------- Authentication (design section 08, S1) ----------
@@ -641,6 +653,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: POST
             Path: /albums/{albumId}/searches
+        DecideMatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/face-profile/matches/{photoId}
 
   WorkerFunction:
     Type: AWS::Serverless::Function
@@ -654,9 +672,6 @@ Resources:
         - CreateRoles
         - !GetAtt WorkerRole.Arn
         - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
-      Environment:
-        Variables:
-          FACE_MATCH_THRESHOLD: !Ref FaceMatchThreshold # matching happens in the worker
       Events:
         Jobs:
           Type: SQS

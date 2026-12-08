@@ -30,6 +30,7 @@ import com.example.glimpse.ui.DownloadState
 import com.example.glimpse.ui.GlimpseViewModel
 import com.example.glimpse.ui.InviteInbox
 import com.example.glimpse.ui.Loadable
+import com.example.glimpse.ui.ManualAddState
 import com.example.glimpse.ui.auth.AuthFlow
 import com.example.glimpse.ui.main.PreviewApp
 import com.example.glimpse.ui.photo.PhotoPickerScreen
@@ -131,6 +132,15 @@ private fun AlbumDetailScreen(
         if (model.photosAlbumId != album.id) model.loadPhotos(album.id)
     }
     val photos = if (model.photosAlbumId == album.id) model.photos else Loadable.Loading
+    // The "내 사진" tab shows its counts before it is opened, so the face profile and the
+    // search are loaded with the album (issue #22: candidates should not hide in a tab).
+    LaunchedEffect(album.id, model.isRemote) {
+        if (model.isRemote && model.faceAlbumId != album.id) model.openFace(album.id)
+    }
+    val faceReady = model.faceAlbumId == album.id && (model.faceProfile as? Loadable.Ready)?.value?.isReady == true
+    LaunchedEffect(album.id, faceReady) {
+        if (faceReady && model.search == null) model.searchMyPhotos(album.id)
+    }
     // 0 = all photos, 1 = my photos (S03). Preview mode has no face search.
     var tab by rememberSaveable(album.id) { mutableStateOf(0) }
     var openPhotoId by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
@@ -171,7 +181,7 @@ private fun AlbumDetailScreen(
                         Tab(selected = tab == 0, onClick = { tab = 0 },
                             text = { Text(stringResource(R.string.tab_all_photos)) })
                         Tab(selected = tab == 1, onClick = { tab = 1 },
-                            text = { Text(stringResource(R.string.tab_my_photos)) })
+                            text = { Text(myPhotosTabLabel(model, album)) })
                     }
                 }
                 if (tab == 1 && model.isRemote) {
@@ -234,8 +244,23 @@ private fun AlbumDetailScreen(
             onDownload = { model.downloadPhoto(album.id, id) },
             onLocationRequested = model::downloadLocationRequested,
             onSave = model::saveDownload,
-            onClose = { openPhotoId = null },
+            onClose = { openPhotoId = null; model.resetManualAdd() },
+            extra = if (tab == 0 && faceReady && status == "READY") {
+                { MyPhotoAction(model, album.id, albumPhoto) }
+            } else null,
         )
+    }
+}
+
+/** "내 사진 N · 확인 M" once a search has run, plain "내 사진" before that. */
+@Composable
+private fun myPhotosTabLabel(model: GlimpseViewModel, album: Album): String {
+    val result = (model.search as? Loadable.Ready)?.value?.takeIf { model.faceAlbumId == album.id }
+        ?: return stringResource(R.string.tab_my_photos)
+    return if (result.candidateCount > 0) {
+        stringResource(R.string.tab_my_photos_with_candidates, result.photos.size, result.candidateCount)
+    } else {
+        stringResource(R.string.tab_my_photos_count, result.photos.size)
     }
 }
 
@@ -316,5 +341,39 @@ private fun UploadPhotoScreen(model: GlimpseViewModel, album: Album, onBack: () 
         MultiUploadScreen(model, album, onBack)
     } else {
         PhotoPickerScreen(albumTitle = album.title, onBack = onBack)
+    }
+}
+
+
+/**
+ * "여기 나도 있어요" in the photo viewer: adds a photo the search missed to my photos.
+ * It never changes the registered face (issue #22).
+ */
+@Composable
+private fun MyPhotoAction(model: GlimpseViewModel, albumId: String, photo: AlbumPhoto?) {
+    photo ?: return
+    val state = model.manualAdd
+    when {
+        state is ManualAddState.Added && state.photoId == photo.id -> Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.added_to_my_photos), color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.weight(1f))
+            TextButton(onClick = { model.undoAddToMyPhotos(albumId, photo.id) }) {
+                Text(stringResource(R.string.candidate_undo))
+            }
+        }
+        model.isInMyPhotos(albumId, photo.id) -> Text(stringResource(R.string.in_my_photos),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (state is ManualAddState.Failed && state.photoId == photo.id) {
+                Text(state.message, color = MaterialTheme.colorScheme.error)
+            }
+            OutlinedButton(
+                onClick = { model.addToMyPhotos(albumId, photo) },
+                enabled = !(state is ManualAddState.Busy),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(stringResource(R.string.add_to_my_photos)) }
+            Text(stringResource(R.string.add_to_my_photos_hint), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }

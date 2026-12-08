@@ -56,10 +56,34 @@ data class FaceProfile(val status: String, val consentedAt: String?, val current
     val isReady: Boolean get() = status == "READY"
 }
 
-data class FoundPhoto(val id: String, val similarity: Double, val displayUrl: String)
+/** [similarity] is null for a photo the member added by hand ("여기 나도 있어요"). */
+data class FoundPhoto(
+    val id: String,
+    val similarity: Double?,
+    val displayUrl: String,
+    val confirmed: Boolean = false,
+)
 
-/** [pendingCount] photos are not analyzed yet and so cannot appear in [photos]. */
-data class SearchResult(val photos: List<FoundPhoto>, val truncated: Boolean, val pendingCount: Int)
+/** Where the matched face is, as fractions of the photo's width and height. */
+data class MatchedFace(val left: Float, val top: Float, val width: Float, val height: Float)
+
+/** "혹시 이 사진에도 있나요?" (issue #22). No score: the member decides. */
+data class CandidatePhoto(val id: String, val displayUrl: String, val faceBox: MatchedFace?)
+
+/** Server side values for a candidate decision; null undoes it. */
+enum class MatchDecision { CONFIRMED, REJECTED }
+
+/**
+ * [pendingCount] photos are not analyzed yet and so cannot appear in [photos].
+ * [candidates] holds the best few of [candidateCount] photos to confirm or reject.
+ */
+data class SearchResult(
+    val photos: List<FoundPhoto>,
+    val truncated: Boolean,
+    val pendingCount: Int,
+    val candidates: List<CandidatePhoto> = emptyList(),
+    val candidateCount: Int = candidates.size,
+)
 
 /** Invite links look like `glimpse://invite?token=…`; a bare token is accepted too. */
 object InviteLinks {

@@ -54,7 +54,8 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 | `PUT /albums/{a}/face-profile` | `{referenceId,consentVersion,accepted:true}` → 200 `{status:"READY",consentVersion,consentedAt}`. 얼굴 0개 `NO_FACE_FOUND`, 여러 개 `MULTIPLE_FACES`(400), 동의 버전이 다르면 409 `CONSENT_OUTDATED` |
 | `GET /albums/{a}/face-profile` | → 200 `{status:NONE/READY/REVOKING/REVOKED, currentConsentVersion, ...}` |
 | `DELETE /albums/{a}/face-profile` | → 202 `{status:"REVOKED"}`. 검색 즉시 차단, 참조 사진 모든 버전 삭제 |
-| `POST /albums/{a}/searches` | `{}` → 200 `{items:[{photoId,similarity,createdAt,displayUrl}], truncated, pendingCount, indexRevision}`. 프로필이 없으면 409 `PROFILE_REQUIRED`. `truncated`는 이제 항상 false(호환용) |
+| `POST /albums/{a}/searches` | `{}` → 200 `{items:[{photoId,similarity,confirmed,createdAt,displayUrl}], candidates:[{photoId,createdAt,displayUrl,faceBox:{left,top,width,height}}], candidateCount, truncated, pendingCount, indexRevision}`. `items`는 유사도 `FaceMatchThreshold`(95) 이상이거나 본인이 확인한 사진(직접 추가한 사진은 `similarity:null`, 맨 뒤). `candidates`는 `FaceCandidateThreshold`(80)~95 사이의 "혹시 이 사진에도 있나요?" 후보로, 점수 높은 순 최대 10장이며 점수는 내려주지 않는다(#22). 프로필이 없으면 409 `PROFILE_REQUIRED`. `truncated`는 이제 항상 false(호환용) |
+| `PUT /albums/{a}/face-profile/matches/{photoId}` | `{decision:"CONFIRMED"\|"REJECTED"\|null}` → 200 `{photoId,decision,inMyPhotos}`. 후보 확인/거절, `null`은 되돌리기. 결과가 없는 사진에 `CONFIRMED`를 보내면 "여기 나도 있어요"(직접 추가), 그 상태에서 `null`이면 다시 빠진다. 확인·거절·직접 추가는 기준 얼굴 데이터에 반영하지 않는다. 결정은 얼굴을 다시 등록하거나 사진이 바뀌면 사라진다. 프로필 없음 409 `PROFILE_REQUIRED`, 거절할 후보 없음 404 |
 
 오류는 `{code, message, requestId, retryable}` 형식이다. 앨범이 없거나 멤버가 아니면 둘 다 404를 반환해 ID 추측을 막는다.
 

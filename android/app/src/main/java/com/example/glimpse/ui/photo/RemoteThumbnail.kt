@@ -64,6 +64,8 @@ fun RemoteThumbnail(
     contentDescription: String,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
+    /** Drawn over the loaded picture, given its pixel size (e.g. a face highlight). */
+    overlay: (@Composable (imageWidth: Int, imageHeight: Int) -> Unit)? = null,
 ) {
     val state by produceState<ThumbnailState>(
         ThumbnailCache.get(photoId)?.let { ThumbnailState.Ready(it) } ?: ThumbnailState.Loading,
@@ -91,12 +93,15 @@ fun RemoteThumbnail(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            is ThumbnailState.Ready -> Image(
-                bitmap = current.bitmap.asImageBitmap(),
-                contentDescription = contentDescription,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = contentScale,
-            )
+            is ThumbnailState.Ready -> {
+                Image(
+                    bitmap = current.bitmap.asImageBitmap(),
+                    contentDescription = contentDescription,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = contentScale,
+                )
+                overlay?.invoke(current.bitmap.width, current.bitmap.height)
+            }
         }
     }
 }
