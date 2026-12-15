@@ -119,7 +119,7 @@ private val GlassTextStyle = TextStyle(
  * How much the wallpaper is darkened (0 = as drawn, 1 = black). The ribbons are bright,
  * so a little dimming keeps the light text readable everywhere.
  */
-private const val WallpaperDim = 0.30f
+private const val WallpaperDim = 0.17f
 
 /**
  * Extra shade inside every glass surface, on top of the dimmed wallpaper (0 = fully clear).
