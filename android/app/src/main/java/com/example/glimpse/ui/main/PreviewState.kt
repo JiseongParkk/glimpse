@@ -8,9 +8,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 
-/** Longest album title, the same limit as the server and the connected screens. */
-const val PREVIEW_TITLE_MAX_LENGTH = 50
-
 /**
  * Preview-mode data. It lives in a ViewModel so a screen rotation keeps the
  * created albums, friends, requests and profile photo. Nothing is sent to a server.
@@ -22,8 +19,9 @@ class PreviewViewModel : ViewModel() {
     var profilePhoto by mutableStateOf<ImageBitmap?>(null)
     private var nextId by mutableIntStateOf(1)
 
-    /** Adds a new empty album at the top. The title is trimmed before saving. */
+    /** Adds a new empty album at the top. The title is trimmed; an invalid title is ignored. */
     fun createAlbum(title: String) {
+        if (!isValidAlbumTitle(title)) return
         albums.add(0, DemoAlbum(nextId, title.trim(), 1, emptyList()))
         nextId += 1
     }

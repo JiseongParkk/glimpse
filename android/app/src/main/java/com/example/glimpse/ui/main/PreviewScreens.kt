@@ -40,8 +40,7 @@ fun HomeTab(albums: List<DemoAlbum>, photo: ImageBitmap?, onProfile: () -> Unit)
     val cal = java.util.Calendar.getInstance()
     // The last six months, ending with the current month (for example 7월 to 12월 in December).
     val thisMonth = cal.get(java.util.Calendar.MONTH) + 1
-    val monthly = (5 downTo 0)
-        .map { back -> ((thisMonth - 1 - back + 12) % 12) + 1 }
+    val monthly = recentMonths(thisMonth)
         .map { m -> "${m}월" to allPhotos.count { it.month == m } }
     val week = listOf("일", "월", "화", "수", "목", "금", "토")
     val dateText = "${cal.get(java.util.Calendar.MONTH) + 1}월 " +

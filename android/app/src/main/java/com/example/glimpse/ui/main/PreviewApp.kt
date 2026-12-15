@@ -287,7 +287,7 @@ fun PreviewBottomBar(
 @Composable
 fun AddAlbumSheet(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
     var name by rememberSaveable { mutableStateOf("") }
-    val length = name.trim().length
+    val length = albumTitleLength(name)
     val tooLong = length > PREVIEW_TITLE_MAX_LENGTH
     GlassSheetOverlay(onDismiss = onDismiss) {
         Text("새 앨범 만들기", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
@@ -308,7 +308,7 @@ fun AddAlbumSheet(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
             text = "만들기",
             onClick = { onCreate(name) },
             modifier = Modifier.fillMaxWidth(),
-            enabled = length > 0 && !tooLong,
+            enabled = isValidAlbumTitle(name),
         )
     }
 }
