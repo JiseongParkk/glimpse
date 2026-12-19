@@ -26,7 +26,7 @@ cfn-lint ..\infra\template.yaml
 
 PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 템플릿 검사를 실행한다.
 
-## M1 API
+## API (M1·M2)
 
 기본 경로는 배포 출력의 `ApiUrl`(…/v1)이다. 모든 요청에 `Authorization: Bearer {accessToken}`이 필요하다. 사용자 ID는 토큰의 `sub`에서만 읽는다.
 
@@ -34,7 +34,11 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 | --- | --- |
 | `POST /albums` | `{title, requestId}` → 202 `{albumId, status}` |
 | `GET /albums` | `?limit&nextToken` → 200 `{items:[{albumId,title,status,role}], nextToken}` |
-| `GET /albums/{a}` | → 200 `{albumId,title,status,role}` |
+| `GET /albums/{a}` | → 200 `{albumId,title,status,role,memberCount}` |
+| `POST /albums/{a}/invites` | 소유자만 → 201 `{inviteId,inviteUrl,expiresAt}`. 링크는 24시간 유효, 원문 토큰은 이 응답에만 있음 |
+| `DELETE /albums/{a}/invites/{inviteId}` | 소유자만 → 204. 반복 호출해도 204 |
+| `POST /invitations/accept` | `{token}` → 200 `{albumId,title,role}`. 이미 멤버면 같은 결과, 나갔던 멤버는 다시 참여 |
+| `DELETE /albums/{a}/members/me` | → 204. 소유자는 409 `OWNER_CANNOT_LEAVE`. 올린 사진은 앨범에 남음 |
 | `POST /albums/{a}/photos/uploads` | `{fileName,mimeType,byteSize,checksumSha256,requestId}` → 201 `{photoId,uploadUrl,method,requiredHeaders,expiresAt}` |
 | `POST /albums/{a}/photos/{p}/complete` | `{requestId}` → 202 `{photoId,status:"QUEUED"}` |
 | `GET /albums/{a}/photos` | `?limit&nextToken` → 200 `{items:[{photoId,status,createdAt,displayUrl}], nextToken}` |
@@ -62,4 +66,6 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 
 ## 아직 없는 것
 
-초대·참여·탈퇴(M2), 얼굴 등록·분석·검색(M3), 삭제·정리 Job·Dispatcher(M4). 확정되지 않은 업로드 객체를 지우는 정리 작업도 M4에서 추가한다.
+얼굴 등록·분석·검색(M3), 사진·앨범 삭제와 정리 Job·Dispatcher(M4). 확정되지 않은 업로드 객체를 지우는 정리 작업도 M4에서 추가한다. 초대 목록 조회와 소유권 이전은 후속 기능이다.
+
+초대 링크는 기본값 `glimpse://invite?token=…`이다(`InviteLinkBase` 파라미터). 메신저에 따라 이 형식의 링크를 누를 수 없을 수 있어서, 앱에 링크를 붙여 넣어 참여하는 방법도 함께 제공한다. 도메인이 생기면 https App Link로 바꾼다.

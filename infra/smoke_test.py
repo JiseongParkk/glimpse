@@ -1,0 +1,185 @@
+"""End-to-end smoke test against a deployed Glimpse API (M1 upload + M2 sharing).
+
+Uses only the Python standard library. Two confirmed Cognito users are needed;
+see infra/README.md ("Smoke test") for creating them without sending email.
+
+    python infra/smoke_test.py --api https://xxxx.execute-api.us-east-1.amazonaws.com/v1 \
+        --region us-east-1 --client-id xxxx --photo path/to/photo.jpg
+
+Credentials come from the environment, never from arguments or logs:
+    GLIMPSE_SMOKE_A_EMAIL, GLIMPSE_SMOKE_A_PASSWORD, GLIMPSE_SMOKE_B_EMAIL, GLIMPSE_SMOKE_B_PASSWORD
+
+The test creates one album owned by A and leaves it in place (album deletion comes in M4).
+Presigned URLs, tokens and passwords are never printed.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import sys
+import uuid
+from urllib import error, parse, request
+
+RESULTS = []
+
+
+def check(name, condition, detail=""):
+    RESULTS.append((name, bool(condition), detail))
+    mark = "PASS" if condition else "FAIL"
+    print(f"[{mark}] {name}" + (f" — {detail}" if detail and not condition else ""))
+    return bool(condition)
+
+
+def http(method, url, headers=None, body=None):
+    data = None
+    headers = dict(headers or {})
+    if isinstance(body, (dict, list)):
+        data = json.dumps(body).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    elif isinstance(body, bytes):
+        data = body
+    req = request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read()
+    except error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def as_json(raw):
+    try:
+        return json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        return {}
+
+
+def sign_in(region, client_id, email, password):
+    status, raw = http(
+        "POST",
+        f"https://cognito-idp.{region}.amazonaws.com/",
+        {"Content-Type": "application/x-amz-json-1.1",
+         "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth"},
+        json.dumps({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": client_id,
+                    "AuthParameters": {"USERNAME": email, "PASSWORD": password}}).encode(),
+    )
+    body = as_json(raw)
+    if status != 200 or "AuthenticationResult" not in body:
+        raise SystemExit(f"Sign-in failed for {email}: HTTP {status} {body.get('__type', '')}")
+    return body["AuthenticationResult"]["AccessToken"]
+
+
+class Client:
+    def __init__(self, api, token):
+        self.api = api.rstrip("/")
+        self.token = token
+
+    def call(self, method, path, body=None):
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        status, raw = http(method, self.api + path, headers, body)
+        return status, as_json(raw)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--api", required=True)
+    parser.add_argument("--region", required=True)
+    parser.add_argument("--client-id", required=True)
+    parser.add_argument("--photo", required=True, help="JPEG under 5MB")
+    args = parser.parse_args()
+
+    env = {k: os.environ.get(k) for k in (
+        "GLIMPSE_SMOKE_A_EMAIL", "GLIMPSE_SMOKE_A_PASSWORD", "GLIMPSE_SMOKE_B_EMAIL", "GLIMPSE_SMOKE_B_PASSWORD")}
+    missing = [k for k, v in env.items() if not v]
+    if missing:
+        raise SystemExit("Missing environment variables: " + ", ".join(missing))
+    with open(args.photo, "rb") as handle:
+        photo = handle.read()
+    if not photo.startswith(b"\xff\xd8\xff"):
+        raise SystemExit("--photo must be a JPEG file")
+
+    run = uuid.uuid4().hex[:12]
+    anonymous = Client(args.api, None)
+    status, _ = anonymous.call("GET", "/albums")
+    check("AT-01 no token is rejected (401)", status == 401, f"got {status}")
+    status, _ = Client(args.api, "not.a.token").call("GET", "/albums")
+    check("AT-01 invalid token is rejected (401)", status == 401, f"got {status}")
+
+    a = Client(args.api, sign_in(args.region, args.client_id, env["GLIMPSE_SMOKE_A_EMAIL"], env["GLIMPSE_SMOKE_A_PASSWORD"]))
+    b = Client(args.api, sign_in(args.region, args.client_id, env["GLIMPSE_SMOKE_B_EMAIL"], env["GLIMPSE_SMOKE_B_PASSWORD"]))
+    check("Cognito sign-in for both users", True)
+
+    status, album = a.call("POST", "/albums", {"title": f"smoke {run}", "requestId": f"smoke-album-{run}"})
+    check("A creates album (202)", status == 202 and album.get("status") == "ACTIVE", f"{status} {album}")
+    album_id = album.get("albumId", "")
+    status, again = a.call("POST", "/albums", {"title": f"smoke {run}", "requestId": f"smoke-album-{run}"})
+    check("Retried create returns the same album", again.get("albumId") == album_id, f"{status} {again}")
+
+    status, _ = b.call("GET", f"/albums/{album_id}")
+    check("B cannot see the album before joining (404)", status == 404, f"got {status}")
+
+    status, invite = a.call("POST", f"/albums/{album_id}/invites")
+    check("A creates invite link (201)", status == 201 and "inviteUrl" in invite, f"{status}")
+    token = parse.parse_qs(parse.urlparse(invite.get("inviteUrl", "")).query).get("token", [""])[0]
+
+    status_b, joined = b.call("POST", "/invitations/accept", {"token": token})
+    check("B joins with the link (200, MEMBER)", status_b == 200 and joined.get("role") == "MEMBER", f"{status_b} {joined}")
+    status, _ = b.call("POST", "/invitations/accept", {"token": token})
+    check("Joining again is harmless (200)", status == 200, f"got {status}")
+    status, _ = b.call("POST", f"/albums/{album_id}/invites")
+    check("Member cannot create invites (403)", status == 403, f"got {status}")
+    status, detail = a.call("GET", f"/albums/{album_id}")
+    check("memberCount is 2", detail.get("memberCount") == 2, f"{status} {detail}")
+
+    checksum = base64.b64encode(hashlib.sha256(photo).digest()).decode()
+    status, upload = b.call("POST", f"/albums/{album_id}/photos/uploads", {
+        "fileName": os.path.basename(args.photo), "mimeType": "image/jpeg", "byteSize": len(photo),
+        "checksumSha256": checksum, "requestId": f"smoke-photo-{run}"})
+    check("B requests upload URL (201)", status == 201 and "uploadUrl" in upload, f"{status}")
+    put_status, _ = http("PUT", upload.get("uploadUrl", ""), upload.get("requiredHeaders", {}), photo)
+    check("B PUTs the original to S3 (200)", put_status == 200, f"got {put_status}")
+    photo_id = upload.get("photoId", "")
+    status, done = b.call("POST", f"/albums/{album_id}/photos/{photo_id}/complete", {"requestId": f"smoke-complete-{run}"})
+    check("Upload confirmed (202 QUEUED)", status == 202 and done.get("status") == "QUEUED", f"{status} {done}")
+    status, done2 = b.call("POST", f"/albums/{album_id}/photos/{photo_id}/complete", {})
+    check("Retried complete gives the same result", status == 202 and done2.get("status") == "QUEUED", f"{status}")
+
+    status, listing = a.call("GET", f"/albums/{album_id}/photos")
+    ids = [item.get("photoId") for item in listing.get("items", [])]
+    check("A sees B's photo in the album", photo_id in ids, f"{status} {ids}")
+    status, download = a.call("GET", f"/albums/{album_id}/photos/{photo_id}/download")
+    get_status, original = http("GET", download.get("downloadUrl", "")) if status == 200 else (status, b"")
+    check("AT-08 downloaded original matches the upload (SHA-256)",
+          get_status == 200 and hashlib.sha256(original).digest() == hashlib.sha256(photo).digest(), f"{get_status}")
+
+    status, big = b.call("POST", f"/albums/{album_id}/photos/uploads", {
+        "fileName": "big.jpg", "mimeType": "image/jpeg", "byteSize": 5 * 1024 * 1024 + 1,
+        "checksumSha256": checksum, "requestId": f"smoke-big-{run}"})
+    check("Over 5MB is refused (413)", status == 413, f"{status} {big.get('code')}")
+    status, gif = b.call("POST", f"/albums/{album_id}/photos/uploads", {
+        "fileName": "a.gif", "mimeType": "image/gif", "byteSize": 10,
+        "checksumSha256": checksum, "requestId": f"smoke-gif-{run}"})
+    check("Non JPEG/PNG is refused (400)", status == 400, f"{status} {gif.get('code')}")
+
+    status, _ = a.call("DELETE", f"/albums/{album_id}/members/me")
+    check("Owner cannot leave (409)", status == 409, f"got {status}")
+    status, _ = b.call("DELETE", f"/albums/{album_id}/members/me")
+    check("B leaves (204)", status == 204, f"got {status}")
+    status, _ = b.call("GET", f"/albums/{album_id}/photos")
+    check("AT-11 B loses access after leaving (404)", status == 404, f"got {status}")
+    status, _ = b.call("GET", f"/albums/{album_id}/photos/{photo_id}/download")
+    check("AT-11 B gets no new download URL (404)", status == 404, f"got {status}")
+
+    status, _ = a.call("DELETE", f"/albums/{album_id}/invites/{invite.get('inviteId', '')}")
+    check("A revokes the invite (204)", status == 204, f"got {status}")
+    status, rejoin = b.call("POST", "/invitations/accept", {"token": token})
+    check("AT-02 revoked link is refused (409)", status == 409 and rejoin.get("code") == "INVITE_REVOKED", f"{status} {rejoin.get('code')}")
+
+    failed = [name for name, ok, _ in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed. album={album_id}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
