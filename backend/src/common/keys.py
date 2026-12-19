@@ -17,6 +17,27 @@ def photo_sk(photo_id: str) -> str:
     return f"{PHOTO_PREFIX}{photo_id}"
 
 
+FACE_PREFIX = "FACE#"
+
+
+def face_sk(face_id: str) -> str:
+    return f"{FACE_PREFIX}{face_id}"
+
+
+def profile_sk(user_id: str) -> str:
+    return f"PROFILE#{user_id}"
+
+
+def reference_prefix(album_id: str, user_id: str) -> str:
+    # Face reference photos are kept apart from album originals (design section 06):
+    # a separate prefix, never indexed into the Collection, used only by their owner.
+    return f"references/{album_id}/{user_id}/"
+
+
+def reference_object_key(album_id: str, user_id: str, reference_id: str) -> str:
+    return f"{reference_prefix(album_id, user_id)}{reference_id}"
+
+
 def invite_pk(token_hash: str) -> str:
     return f"INVITE#{token_hash}"
 

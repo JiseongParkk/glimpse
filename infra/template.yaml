@@ -1,8 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Glimpse backend, milestone M1 (design v0.1): Cognito login, album API,
-  photo upload with confirmed S3 versions. Face analysis resources come in M3/M4.
+  Glimpse backend (design v0.1): Cognito login, albums and invites (M1-M2),
+  photo upload with confirmed S3 versions, face indexing worker, face profile
+  and search with one Rekognition Collection per album (M3). SQS/DLQ and
+  deletion cleanup come in M4.
 
 Parameters:
   Stage:
@@ -22,6 +24,14 @@ Parameters:
       Leave empty to create least-privilege roles for each function. Set to an
       existing role name (LabRole in AWS Academy Learner Lab, which cannot create
       IAM roles) to run both functions with that role instead.
+  FaceMatchThreshold:
+    Type: Number
+    Default: 95
+    MinValue: 80
+    MaxValue: 99
+    Description: >
+      Rekognition similarity cut-off for "my photos". 90/95/99 are candidates to
+      tune with the consented test set (design section 21); not a probability.
 
 Conditions:
   CreateRoles: !Equals [!Ref ExistingLambdaRole, ""]
@@ -41,6 +51,7 @@ Globals:
       Variables:
         TABLE_NAME: !Ref Table
         BUCKET_NAME: !Ref PhotoBucket
+        COLLECTION_PREFIX: !Sub glimpse-${Stage}
         LOG_LEVEL: INFO
 
 Resources:
@@ -131,6 +142,9 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: ttl
         Enabled: true
+      # New Job records start the face worker (M3). M4 moves delivery to Outbox → SQS.
+      StreamSpecification:
+        StreamViewType: KEYS_ONLY
 
   PhotoBucket:
     Type: AWS::S3::Bucket
@@ -212,6 +226,20 @@ Resources:
                 Resource:
                   - !GetAtt Table.Arn
                   - !Sub ${Table.Arn}/index/*
+              # Leaving an album deletes the member's face reference photo (UC-12).
+              - Sid: OwnReferencesCleanup
+                Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/references/*
+              - Sid: ListReferenceVersions
+                Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt PhotoBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: references/*
 
   PhotosRole:
     Type: AWS::IAM::Role
@@ -252,6 +280,109 @@ Resources:
                   - s3:GetObject
                   - s3:GetObjectVersion
                 Resource: !Sub ${PhotoBucket.Arn}/originals/*
+
+  FacesRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-faces
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                Resource: !GetAtt Table.Arn
+              - Sid: References
+                Effect: Allow
+                Action:
+                  - s3:PutObject # signs the reference upload URL
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/references/*
+              - Sid: ListReferenceVersions
+                Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !GetAtt PhotoBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: references/*
+              - Sid: DisplayUrlsForResults
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/originals/*
+              - Sid: SearchOnly
+                Effect: Allow
+                Action:
+                  - rekognition:DetectFaces
+                  - rekognition:SearchFacesByImage
+                Resource: "*"
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRoles
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: glimpse-worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                Resource: !GetAtt Table.Arn
+              - Sid: ReadJobStream
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource: !GetAtt Table.StreamArn
+              - Sid: ReadOriginals
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${PhotoBucket.Arn}/originals/*
+              - Sid: IndexIntoAlbumCollections
+                Effect: Allow
+                Action:
+                  - rekognition:CreateCollection
+                  - rekognition:IndexFaces
+                  - rekognition:DeleteFaces
+                Resource: !Sub arn:${AWS::Partition}:rekognition:${AWS::Region}:${AWS::AccountId}:collection/glimpse-${Stage}-*
 
   # ---------- Functions ----------
   AlbumsFunction:
@@ -346,6 +477,76 @@ Resources:
             Method: GET
             Path: /albums/{albumId}/photos/{photoId}/download
 
+  FacesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: faces.handler.handler
+      Description: Face profile (consent, single-face check, revoke) and my-photo search
+      Timeout: 30
+      Role: !If
+        - CreateRoles
+        - !GetAtt FacesRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Environment:
+        Variables:
+          FACE_MATCH_THRESHOLD: !Ref FaceMatchThreshold
+      Events:
+        CreateReferenceUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/face-profile/uploads
+        RegisterProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/face-profile
+        GetProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/face-profile
+        DeleteProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: DELETE
+            Path: /albums/{albumId}/face-profile
+        Search:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/searches
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: worker.handler.handler
+      Description: Indexes faces of confirmed photos into the album Collection
+      # BatchSize 1 per shard keeps Rekognition calls sequential per table shard.
+      # No reserved concurrency: Learner Lab accounts have too low a limit to reserve any.
+      Timeout: 60 # design section 20
+      Role: !If
+        - CreateRoles
+        - !GetAtt WorkerRole.Arn
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Events:
+        NewJobs:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt Table.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 1
+            MaximumRetryAttempts: 5
+            BisectBatchOnFunctionError: true
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"PK": {"S": [{"prefix": "JOB#"}]}}}}'
+
   AlbumsLogGroup:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: Delete
@@ -362,6 +563,22 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${PhotosFunction}
       RetentionInDays: 14
 
+  FacesLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${FacesFunction}
+      RetentionInDays: 14
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${WorkerFunction}
+      RetentionInDays: 14
+
 Outputs:
   ApiUrl:
     Description: Base URL for the app (includes /v1)
@@ -374,3 +591,6 @@ Outputs:
     Value: !Ref Table
   PhotoBucketName:
     Value: !Ref PhotoBucket
+  WorkerFunctionName:
+    Description: Invoke with {"reprocessPending":true} to retry Jobs left pending
+    Value: !Ref WorkerFunction

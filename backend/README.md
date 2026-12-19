@@ -6,10 +6,12 @@ Python 3.13 Lambda 함수. AWS 리소스 정의와 배포 방법은 [infra/READM
 
 | 경로 | 내용 |
 | --- | --- |
-| `src/common/` | 인증 정보 추출, 공통 오류 형식, 입력 검증, DynamoDB 키, 멤버 권한 검사 |
-| `src/albums/handler.py` | 앨범 생성·목록·상세 |
+| `src/common/` | 인증 정보 추출, 공통 오류 형식, 입력 검증, DynamoDB 키, 멤버 권한 검사, 사진 저장 규칙, Collection·참조 사진 정리 |
+| `src/albums/` | 앨범 생성·목록·상세, 초대·참여·나가기 |
 | `src/photos/handler.py` | 업로드 URL 발급, 업로드 확정, 사진 목록, 다운로드 URL |
-| `tests/` | moto로 S3·DynamoDB를 흉내 낸 단위 테스트 |
+| `src/faces/handler.py` | 얼굴 등록(동의·얼굴 1개 검사), 상태 조회, 철회, 내 사진 검색 |
+| `src/worker/handler.py` | 확정된 사진의 얼굴을 앨범 Collection에 색인 |
+| `tests/` | moto로 S3·DynamoDB를, 가짜 객체로 Rekognition을 흉내 낸 단위 테스트 |
 
 boto3는 Lambda 런타임에 포함되어 있어 함수 패키지에 의존성을 넣지 않는다.
 
@@ -26,7 +28,7 @@ cfn-lint ..\infra\template.yaml
 
 PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 템플릿 검사를 실행한다.
 
-## API (M1·M2)
+## API (M1·M2·M3)
 
 기본 경로는 배포 출력의 `ApiUrl`(…/v1)이다. 모든 요청에 `Authorization: Bearer {accessToken}`이 필요하다. 사용자 ID는 토큰의 `sub`에서만 읽는다.
 
@@ -43,6 +45,11 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 | `POST /albums/{a}/photos/{p}/complete` | `{requestId}` → 202 `{photoId,status:"QUEUED"}` |
 | `GET /albums/{a}/photos` | `?limit&nextToken` → 200 `{items:[{photoId,status,createdAt,displayUrl}], nextToken}` |
 | `GET /albums/{a}/photos/{p}/download` | → 200 `{downloadUrl,expiresAt}` |
+| `POST /albums/{a}/face-profile/uploads` | `{mimeType,byteSize}` → 201 `{referenceId,uploadUrl,method,requiredHeaders,expiresAt}`. 본인 전용 경로 |
+| `PUT /albums/{a}/face-profile` | `{referenceId,consentVersion,accepted:true}` → 200 `{status:"READY",consentVersion,consentedAt}`. 얼굴 0개 `NO_FACE_FOUND`, 여러 개 `MULTIPLE_FACES`(400), 동의 버전이 다르면 409 `CONSENT_OUTDATED` |
+| `GET /albums/{a}/face-profile` | → 200 `{status:NONE/READY/REVOKING/REVOKED, currentConsentVersion, ...}` |
+| `DELETE /albums/{a}/face-profile` | → 202 `{status:"REVOKED"}`. 검색 즉시 차단, 참조 사진 모든 버전 삭제 |
+| `POST /albums/{a}/searches` | `{}` → 200 `{items:[{photoId,similarity,createdAt,displayUrl}], truncated, pendingCount, indexRevision}`. 프로필이 없으면 409 `PROFILE_REQUIRED` |
 
 오류는 `{code, message, requestId, retryable}` 형식이다. 앨범이 없거나 멤버가 아니면 둘 다 404를 반환해 ID 추측을 막는다.
 
@@ -55,17 +62,27 @@ PR마다 GitHub Actions(`.github/workflows/backend.yml`)가 같은 테스트와 
 
 `displayUrl`과 `downloadUrl`은 1분 뒤 만료되므로 화면에 다시 표시할 때 목록을 새로 받는다. URL은 로그에 남기지 않는다.
 
+### 얼굴 분석과 검색 (M3)
+
+- **분석:** `complete`가 남긴 `INDEX_PHOTO` Job이 DynamoDB 스트림으로 Worker를 깨운다. Worker는 리스를 잡고, 고정된 원본 버전을 읽어 앨범 Collection에 `IndexFaces`(사진당 최대 20개)를 실행한다. 얼굴마다 FaceMap(`FACE#{faceId}` → photoId·세대)을 기록한 뒤 사진을 `READY`나 `NO_FACE`로 바꾼다. 일시 오류는 5번까지 재시도하고, 그래도 실패하면 Job은 `DEAD`, 사진은 `FAILED`가 된다. 분석 중에 사진 상태나 세대가 바뀌었으면 결과를 반영하지 않고 색인을 되돌린다.
+- **복구:** Worker를 `{"reprocessPending": true}`로 직접 실행하면 아직 남아 있는 Job(PENDING·재시도 대기·리스 만료)을 다시 처리한다(배포 출력 `WorkerFunctionName`).
+- **등록:** 참조 사진은 `references/{album}/{user}/`에만 저장하고 Collection에 색인하지 않는다. `DetectFaces`로 신뢰도 90 이상인 얼굴이 정확히 1개일 때만 `READY`가 된다. 실패하면 새로 올린 사진만 지우고, 기존 프로필은 그대로 둔다.
+- **검색:** 본인 참조 사진으로 이 앨범 Collection만 `SearchFacesByImage`(최대 4096개, 임계값 `FaceMatchThreshold` 기본 95)를 실행한다. FaceMap과 사진 상태를 대조해 `READY`이고 세대가 맞는 사진만, 사진당 한 번, 유사도 높은 순으로 돌려준다. 응답 직전에 멤버십과 프로필을 다시 확인한다. `similarity`는 정렬용 값이며 확률이나 신원 확인으로 표시하지 않는다.
+- **철회·나가기:** 프로필을 `REVOKING`으로 바꿔 검색을 먼저 막고, 참조 사진의 모든 버전을 지운 뒤 `REVOKED`로 바꾼다. 앨범을 나가면 그 앨범의 프로필도 같은 방식으로 철회된다.
+
 ## 설계서 v0.1과 다른 점
 
 | 항목 | 설계서 | M1 구현 | 이유 |
 | --- | --- | --- | --- |
-| 앨범 생성 상태 | PROVISIONING → Worker가 Collection 생성 후 ACTIVE | 바로 ACTIVE | Collection과 Worker는 M3·M4 범위. 그때 PROVISIONING 단계를 추가한다 |
+| 앨범 생성 상태 | PROVISIONING → Worker가 Collection 생성 후 ACTIVE | 바로 ACTIVE. Collection은 첫 분석 때 Worker가 만듦(M3) | 생성 API가 외부 서비스 지연에 묶이지 않고, 사진이 없는 앨범은 Collection 비용이 들지 않는다 |
+| Job 전달 (M3) | Outbox → Dispatcher → SQS → Worker | DynamoDB 스트림(Job INSERT만 필터) → Worker, 스트림 재시도 5회 | SQS·DLQ·Dispatcher는 M4. 직접 실행 복구로 누락을 처리한다 |
+| 얼굴 등록 응답 | READY 또는 VALIDATING | 동기 검사 후 READY 또는 400 | `DetectFaces`가 짧아 별도 비동기 단계가 필요 없다 |
+| 철회 응답 | 202 REVOKING 후 비동기 정리 | 동기 정리 후 202 REVOKED(실패 시 REVOKING 유지) | 참조 사진은 사용자당 1개라 즉시 정리할 수 있다 |
 | 중복 요청 기록 | `ALBUM#{a} / REQUEST#{u}#{key}` 항목 | `(사용자, requestId)`로 albumId·photoId를 결정적으로 생성 | 별도 기록 없이 같은 요청은 같은 ID가 되고, 내용이 다르면 409 |
 | 업로드 검증 | HEAD로 길이·타입·체크섬 확인 | HEAD로 길이·타입·VersionId 확인 후 그 버전을 읽어 SHA-256과 파일 서명(JPEG/PNG) 직접 검사 | presigned URL의 체크섬 헤더 처리에 의존하지 않고, 5MB 이하라 Lambda에서 읽어도 부담이 작다 |
-| Job 전달 | Outbox → Dispatcher → SQS | Job을 PENDING으로 기록만 함 | Dispatcher·SQS·Worker는 M4. 기록 형식은 설계서 06절을 따른다 |
 
 ## 아직 없는 것
 
-얼굴 등록·분석·검색(M3), 사진·앨범 삭제와 정리 Job·Dispatcher(M4). 확정되지 않은 업로드 객체를 지우는 정리 작업도 M4에서 추가한다. 초대 목록 조회와 소유권 이전은 후속 기능이다.
+사진·앨범 삭제와 그 정리 Job, Outbox Dispatcher·SQS·DLQ(M4). 인식 품질 실험과 임계값 확정(동의한 팀원 사진 필요, 설계서 21절). 확정되지 않은 업로드 객체를 지우는 정리 작업도 M4에서 추가한다. 초대 목록 조회와 소유권 이전은 후속 기능이다.
 
 초대 링크는 기본값 `glimpse://invite?token=…`이다(`InviteLinkBase` 파라미터). 메신저에 따라 이 형식의 링크를 누를 수 없을 수 있어서, 앱에 링크를 붙여 넣어 참여하는 방법도 함께 제공한다. 도메인이 생기면 https App Link로 바꾼다.
