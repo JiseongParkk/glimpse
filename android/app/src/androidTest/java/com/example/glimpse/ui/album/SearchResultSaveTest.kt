@@ -71,7 +71,8 @@ class SearchResultSaveTest {
             compose.onNodeWithContentDescription("홈").assertIsSelected()
             compose.onNodeWithContentDescription("앨범").performClick()
             compose.onNodeWithText(album.title).performScrollTo().performClick()
-            compose.onNodeWithText("내 사진").performClick()
+            // The tab shows counts once the search ran ("내 사진 1"), see issue #22.
+            compose.onNodeWithText("내 사진", substring = true).performClick()
             compose.onNodeWithContentDescription("앨범 사진").performScrollTo().performClick()
             compose.onNodeWithText("사진 삭제").assertDoesNotExist()
             compose.onNodeWithText("원본 저장").performScrollTo().performClick()
@@ -81,7 +82,7 @@ class SearchResultSaveTest {
             compose.waitUntil(timeoutMillis = 5000) {
                 compose.onAllNodesWithText("원본 저장").fetchSemanticsNodes().isEmpty()
             }
-            compose.onNodeWithText("내 사진").assertIsSelected()
+            compose.onNodeWithText("내 사진", substring = true).assertIsSelected()
             compose.onNodeWithContentDescription("앨범 사진").assertExists()
             compose.runOnIdle { assertEquals(List(2) { album.id to match.id }, requests) }
             assertArrayEquals(bytes, target.readBytes())
