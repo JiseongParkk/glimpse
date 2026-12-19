@@ -3,6 +3,7 @@ package com.example.glimpse.ui.album
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.junit4.StateRestorationTester
+import com.example.glimpse.data.LocalPreviewRepository
 import com.example.glimpse.ui.theme.GlimpseTheme
 import org.junit.Rule
 import org.junit.Test
@@ -11,7 +12,7 @@ class AlbumsFlowTest {
     @get:Rule val compose = createComposeRule()
 
     @Test fun validatesNameCreatesAlbumAndOpensPhotoPreview() {
-        compose.setContent { GlimpseTheme { AlbumsApp() } }
+        compose.setContent { GlimpseTheme { AlbumsApp(LocalPreviewRepository()) } }
         compose.onNodeWithText("아직 앨범이 없어요").assertIsDisplayed()
         compose.onNodeWithText("앨범 만들기").performClick()
         // The screen heading and button share a label; select the clickable one.
@@ -32,7 +33,7 @@ class AlbumsFlowTest {
     }
 
     @Test fun cancellingDraftDoesNotCreateAlbum() {
-        compose.setContent { GlimpseTheme { AlbumsApp() } }
+        compose.setContent { GlimpseTheme { AlbumsApp(LocalPreviewRepository()) } }
         compose.onNodeWithText("앨범 만들기").performClick()
         compose.onNodeWithText("앨범 이름").performTextInput("취소할 앨범")
         compose.onNodeWithText("← 내 앨범").performClick()
@@ -45,7 +46,7 @@ class AlbumsFlowTest {
 
     @Test fun draftAndCreatedAlbumsSurviveActivityRestoration() {
         val restore = StateRestorationTester(compose)
-        restore.setContent { GlimpseTheme { AlbumsApp() } }
+        restore.setContent { GlimpseTheme { AlbumsApp(LocalPreviewRepository()) } }
         compose.onNodeWithText("앨범 만들기").performClick()
         compose.onNodeWithText("앨범 이름").performTextInput("클라우드 팀")
         restore.emulateSavedInstanceStateRestore()
