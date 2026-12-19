@@ -115,6 +115,18 @@ private val GlassTextStyle = TextStyle(
     shadow = Shadow(color = Color.Black.copy(alpha = 0.6f), offset = Offset(0f, 1f), blurRadius = 6f),
 )
 
+/**
+ * How much the wallpaper is darkened (0 = as drawn, 1 = black). The ribbons are bright,
+ * so a little dimming keeps the light text readable everywhere.
+ */
+private const val WallpaperDim = 0.17f
+
+/**
+ * Extra shade inside every glass surface, on top of the dimmed wallpaper (0 = fully clear).
+ * It keeps the glass look but gives the text on cards and buttons a calmer background.
+ */
+private const val GlassShade = 0.12f
+
 /** The mockup wallpaper image (res/drawable-nodpi/glimpse_wallpaper.webp). */
 val LocalWallpaper = compositionLocalOf<ImageBitmap?> { null }
 
@@ -214,6 +226,7 @@ fun GlassSurface(
                     translate(-origin.x, -origin.y) {
                         drawGlassWallpaper(rootSize, wallpaper)
                     }
+                    drawRect(Color.Black.copy(alpha = GlassShade))
                     if (tint.alpha > 0f) drawRect(tint)
                 }
         )
@@ -311,6 +324,7 @@ fun DrawScope.drawGlassWallpaper(target: Size, image: ImageBitmap?) {
     if (target.width <= 0f || target.height <= 0f) return
     if (image == null) {
         drawProceduralWallpaper(target)
+        drawRect(Color.Black.copy(alpha = WallpaperDim), size = target)
         return
     }
     val s = maxOf(target.width / image.width, target.height / image.height)
@@ -319,6 +333,7 @@ fun DrawScope.drawGlassWallpaper(target: Size, image: ImageBitmap?) {
     scale(s, s, pivot = Offset.Zero) {
         drawImage(image, topLeft = Offset(ox / s, oy / s))
     }
+    drawRect(Color.Black.copy(alpha = WallpaperDim), size = target)
 }
 
 fun DrawScope.drawProceduralWallpaper(target: Size) {
