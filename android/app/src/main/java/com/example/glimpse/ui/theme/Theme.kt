@@ -1,57 +1,39 @@
 package com.example.glimpse.ui.theme
 
-import android.app.Activity
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
-)
-
-private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
-
-    /* Other default colors to override
-    background = Color(0xFFFFFBFE),
-    surface = Color(0xFFFFFBFE),
-    onPrimary = Color.White,
-    onSecondary = Color.White,
-    onTertiary = Color.White,
-    onBackground = Color(0xFF1C1B1F),
-    onSurface = Color(0xFF1C1B1F),
-    */
+// Fixed dark scheme. Dynamic color is intentionally off so the brand look is
+// identical on every device and wallpaper.
+private val GlimpseColors = darkColorScheme(
+    primary = Violet,
+    // Dark text on the violet accent: 5.2:1 contrast (light text was only 3.2:1).
+    onPrimary = Ink0,
+    primaryContainer = VioletContainer,
+    onPrimaryContainer = VioletLight,
+    secondary = TextMuted,
+    onSecondary = Ink0,
+    secondaryContainer = Ink3,
+    onSecondaryContainer = TextPrimary,
+    tertiary = VioletLight,
+    onTertiary = Ink0,
+    background = Ink1,
+    onBackground = TextPrimary,
+    surface = Ink2,
+    onSurface = TextPrimary,
+    surfaceVariant = Ink3,
+    onSurfaceVariant = TextMuted,
+    outline = Outline,
+    outlineVariant = Ink3,
+    error = Danger,
+    onError = Ink0,
 )
 
 @Composable
-fun GlimpseTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    // Dynamic color is available on Android 12+
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
-
+fun GlimpseTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = GlimpseColors,
         typography = Typography,
         content = content
     )

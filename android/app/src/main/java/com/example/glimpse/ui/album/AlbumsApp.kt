@@ -33,6 +33,7 @@ import com.example.glimpse.ui.GlimpseViewModel
 import com.example.glimpse.ui.InviteInbox
 import com.example.glimpse.ui.Loadable
 import com.example.glimpse.ui.auth.AuthFlow
+import com.example.glimpse.ui.main.PreviewApp
 import com.example.glimpse.ui.photo.PhotoPickerScreen
 import com.example.glimpse.ui.photo.RemoteThumbnail
 import java.util.UUID
@@ -58,6 +59,11 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
     }
     if (!model.signedIn) {
         AuthFlow(model)
+        return
+    }
+    if (!model.isRemote) {
+        // Preview mode (no server): the new app screens run on sample data.
+        PreviewApp()
         return
     }
 
