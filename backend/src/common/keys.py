@@ -21,7 +21,21 @@ FACE_PREFIX = "FACE#"
 
 
 def face_sk(face_id: str) -> str:
+    # Before consent-only matching (docs/decisions.md) every photo face was indexed and
+    # mapped here. New photos never create these; they remain only so old data is cleaned up.
     return f"{FACE_PREFIX}{face_id}"
+
+
+MATCH_PREFIX = "MATCH#"
+
+
+def match_user_prefix(user_id: str) -> str:
+    return f"{MATCH_PREFIX}{user_id}#"
+
+
+def match_sk(user_id: str, photo_id: str) -> str:
+    # "This consenting member appears in this photo" - the only face result kept.
+    return f"{match_user_prefix(user_id)}{photo_id}"
 
 
 def profile_sk(user_id: str) -> str:

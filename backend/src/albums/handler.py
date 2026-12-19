@@ -1,8 +1,8 @@
 """Album API (design section 08): create, list and detail here; invites,
-joining and leaving in albums/members.py.
+joining and leaving in albums/members.py; member activity in albums/activity.py.
 
-Albums become ACTIVE immediately; the Rekognition Collection is created on the
-first face operation. Deleting an album marks it DELETING and queues a cleanup Job.
+Albums become ACTIVE immediately. Deleting an album marks it DELETING and queues
+a cleanup Job.
 """
 
 import uuid
@@ -11,9 +11,11 @@ from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 from albums import members
+from albums.activity import album_activity
 from common import jobs, keys
 from common.access import require_member
 from common.aws import dynamodb, dynamodb_resource, table, table_name, to_ddb
+from common.users import display_name
 from common.http import (
     ApiError,
     decode_cursor,
@@ -61,6 +63,9 @@ def create_album(request):
         "GSI1PK": keys.user_gsi_pk(user_id),
         "GSI1SK": keys.album_gsi_sk(album_id),
     }
+    name = display_name(request)
+    if name:
+        owner["displayName"] = name
     try:
         dynamodb().transact_write_items(
             TransactItems=[
@@ -197,6 +202,7 @@ handler = make_handler({
     "POST /albums": create_album,
     "GET /albums": list_albums,
     "GET /albums/{albumId}": get_album,
+    "GET /albums/{albumId}/activity": album_activity,
     "DELETE /albums/{albumId}": delete_album,
     **members.ROUTES,
 })

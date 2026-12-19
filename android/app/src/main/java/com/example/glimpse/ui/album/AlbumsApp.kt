@@ -309,6 +309,7 @@ private fun AlbumDetailScreen(
                 if (tab == 1 && model.isRemote) {
                     MyPhotosTab(model, album, onManageFace)
                 } else {
+                    model.activity?.let { ActivityCard(it) }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.album_photos), style = MaterialTheme.typography.titleLarge,
                             modifier = Modifier.weight(1f))
@@ -332,6 +333,9 @@ private fun AlbumDetailScreen(
                         PhotoViewerDialog(
                             photo = opened,
                             statusLabel = photoStatusLabel(opened.status),
+                            canRetryAnalysis = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
+                            retryState = model.retryAnalysisState,
+                            onRetryAnalysis = { model.retryAnalysis(album.id, opened.id) },
                             canDelete = model.isRemote && (opened.uploadedByMe || album.role == "OWNER"),
                             deleteState = model.deletePhotoState,
                             onDelete = { model.deletePhoto(album.id, opened.id) { openPhotoId = null } },

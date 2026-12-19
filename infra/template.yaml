@@ -340,6 +340,8 @@ Resources:
                   - dynamodb:UpdateItem
                   - dynamodb:Query
                   - dynamodb:BatchGetItem
+                  - dynamodb:DeleteItem # revoking deletes the member's matches
+                  - dynamodb:BatchWriteItem
                 Resource: !GetAtt Table.Arn
               - Sid: References
                 Effect: Allow
@@ -363,11 +365,9 @@ Resources:
                   - s3:GetObject
                   - s3:GetObjectVersion
                 Resource: !Sub ${PhotoBucket.Arn}/originals/*
-              - Sid: SearchOnly
+              - Sid: SingleFaceCheck
                 Effect: Allow
-                Action:
-                  - rekognition:DetectFaces
-                  - rekognition:SearchFacesByImage
+                Action: rekognition:DetectFaces
                 Resource: "*"
 
   WorkerRole:
@@ -420,12 +420,17 @@ Resources:
                 Effect: Allow
                 Action: s3:ListBucketVersions
                 Resource: !GetAtt PhotoBucket.Arn
-              - Sid: AlbumCollections
+              - Sid: ConsentOnlyMatching
                 Effect: Allow
                 Action:
-                  - rekognition:CreateCollection
+                  - rekognition:DetectFaces
+                  - rekognition:CompareFaces
+                Resource: "*"
+              # Only to clean up Collections of albums analyzed before consent-only matching.
+              - Sid: LegacyCollectionCleanup
+                Effect: Allow
+                Action:
                   - rekognition:DeleteCollection
-                  - rekognition:IndexFaces
                   - rekognition:DeleteFaces
                 Resource: !Sub arn:${AWS::Partition}:rekognition:${AWS::Region}:${AWS::AccountId}:collection/glimpse-${Stage}-*
 
@@ -498,6 +503,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: GET
             Path: /albums/{albumId}
+        AlbumActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /albums/{albumId}/activity
         DeleteAlbum:
           Type: HttpApi
           Properties:
@@ -570,6 +581,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: DELETE
             Path: /albums/{albumId}/photos/{photoId}
+        RetryAnalysis:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /albums/{albumId}/photos/{photoId}/analysis
 
   FacesFunction:
     Type: AWS::Serverless::Function
@@ -581,9 +598,6 @@ Resources:
         - CreateRoles
         - !GetAtt FacesRole.Arn
         - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
-      Environment:
-        Variables:
-          FACE_MATCH_THRESHOLD: !Ref FaceMatchThreshold
       Events:
         CreateReferenceUpload:
           Type: HttpApi
@@ -620,7 +634,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: worker.handler.handler
-      Description: Runs queued Jobs - face indexing, photo/album deletion, profile cleanup
+      Description: Runs queued Jobs - consent-only face matching, photo/album deletion, profile cleanup
       # MaximumConcurrency on the queue (5) already caps this function and its
       # Rekognition calls; reserved concurrency would add nothing to that.
       Timeout: 60 # design section 20
@@ -628,6 +642,9 @@ Resources:
         - CreateRoles
         - !GetAtt WorkerRole.Arn
         - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLambdaRole}
+      Environment:
+        Variables:
+          FACE_MATCH_THRESHOLD: !Ref FaceMatchThreshold # matching happens in the worker
       Events:
         Jobs:
           Type: SQS

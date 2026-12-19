@@ -43,6 +43,11 @@ interface GlimpseRepository {
     /** The confirmed original, checked against its checksum (screen S06, AT-08). */
     suspend fun downloadPhoto(albumId: String, photoId: String): DownloadedPhoto = throw previewOnly()
 
+    suspend fun albumActivity(albumId: String): AlbumActivity = throw previewOnly()
+
+    /** Analyze a FAILED photo again (uploader or owner). Returns the photo's new status. */
+    suspend fun retryAnalysis(albumId: String, photoId: String): String = throw previewOnly()
+
     // Deletion (M4).
     suspend fun deletePhoto(albumId: String, photoId: String): Unit = throw previewOnly()
     suspend fun deleteAlbum(albumId: String): Unit = throw previewOnly()
@@ -118,6 +123,10 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
 
     override suspend fun downloadPhoto(albumId: String, photoId: String) =
         io { api.fetchOriginal(api.downloadTicket(albumId, photoId)) }
+
+    override suspend fun retryAnalysis(albumId: String, photoId: String) = io { api.retryAnalysis(albumId, photoId) }
+
+    override suspend fun albumActivity(albumId: String) = io { api.albumActivity(albumId) }
 
     override suspend fun deletePhoto(albumId: String, photoId: String) = io { api.deletePhoto(albumId, photoId) }
 

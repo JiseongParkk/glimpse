@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumDetail
+import com.example.glimpse.data.AlbumActivity
 import com.example.glimpse.data.AlbumPhoto
 import com.example.glimpse.data.DownloadedPhoto
 import com.example.glimpse.data.FACE_CONSENT_VERSION
@@ -289,6 +290,30 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
 
     fun resetDeletePhoto() {
         if (deletePhotoState != ActionState.Busy) deletePhotoState = ActionState.Idle
+        if (retryAnalysisState != ActionState.Busy) retryAnalysisState = ActionState.Idle
+    }
+
+    var retryAnalysisState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    /** Queue a FAILED photo for analysis again; the grid shows "분석 대기" right away. */
+    fun retryAnalysis(albumId: String, photoId: String) {
+        if (retryAnalysisState == ActionState.Busy) return
+        retryAnalysisState = ActionState.Busy
+        viewModelScope.launch {
+            retryAnalysisState = try {
+                val status = repository.retryAnalysis(albumId, photoId)
+                (photos as? Loadable.Ready)?.let { current ->
+                    if (photosAlbumId == albumId) {
+                        photos = Loadable.Ready(current.value.map { if (it.id == photoId) it.copy(status = status) else it })
+                    }
+                }
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
     }
 
     /** The photo leaves the list at once; the server finishes removing it in the background. */
@@ -304,6 +329,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
                 (search as? Loadable.Ready)?.let { current ->
                     search = Loadable.Ready(current.value.copy(photos = current.value.photos.filter { it.id != photoId }))
                 }
+                if (photosAlbumId == albumId) loadActivity(albumId)
                 onDeleted()
                 ActionState.Idle
             } catch (error: GlimpseException) {
@@ -464,6 +490,8 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         repository.signOut()
         ThumbnailCache.clear()
         photosJob?.cancel()
+        activityJob?.cancel()
+        activity = null
         signedIn = repository.isSignedIn
         albums = Loadable.Loading
         photos = Loadable.Loading
@@ -484,6 +512,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         search = null
         deleteAlbumState = ActionState.Idle
         deletePhotoState = ActionState.Idle
+        retryAnalysisState = ActionState.Idle
         download = DownloadState.Idle
         // A pending invite stays, so the next account to sign in can still accept it.
     }
@@ -530,6 +559,28 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
             } catch (error: GlimpseException) {
                 handle(error)
                 Loadable.Failed(error.message)
+            }
+        }
+        loadActivity(albumId)
+    }
+
+    // ----- Album activity: who shared, who is in the photos (refreshed with the photo list) -----
+
+    /** Null while there is nothing to show (preview mode, other album, or it failed: it is optional). */
+    var activity by mutableStateOf<AlbumActivity?>(null)
+        private set
+    private var activityJob: Job? = null
+
+    private fun loadActivity(albumId: String) {
+        activityJob?.cancel()
+        activity = null
+        if (!repository.isRemote) return
+        activityJob = viewModelScope.launch {
+            activity = try {
+                repository.albumActivity(albumId).takeIf { photosAlbumId == albumId }
+            } catch (error: GlimpseException) {
+                handle(error)
+                null
             }
         }
     }

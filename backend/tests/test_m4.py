@@ -15,7 +15,8 @@ from conftest import USER_A, USER_B, call, face_jpeg
 from dispatcher.handler import handler as dispatcher
 from faces.handler import handler as faces
 from photos.handler import handler as photos
-from test_faces import SEARCH, job_item, join, new_album, photo_item, reference_versions, register, run, table, upload
+from test_faces import (SEARCH, job_item, join, matches, new_album, photo_item, reference_versions, register, run,
+                        table, upload)
 from worker.handler import handler as worker
 
 DELETE_PHOTO = "DELETE /albums/{albumId}/photos/{photoId}"
@@ -100,7 +101,7 @@ def test_duplicate_messages_are_harmless(rekognition, queue):
     records = receive(queue)
     assert len(records) == 2
     assert worker({"Records": records}, None) == {"batchItemFailures": []}
-    assert len([c for c in rekognition.calls if c[0] == "index_faces"]) == 1
+    assert len([c for c in rekognition.calls if c[0] == "detect_faces"]) == 1
 
 
 def test_dispatcher_dying_right_after_sending_loses_nothing(rekognition, queue, monkeypatch):
@@ -132,7 +133,7 @@ def test_dispatcher_dying_right_after_sending_loses_nothing(rekognition, queue, 
     assert len(records) == 2
     assert worker({"Records": records}, None) == {"batchItemFailures": []}
     assert photo_item(album_id, photo_id)["status"] == "READY"
-    assert len([c for c in rekognition.calls if c[0] == "index_faces"]) == 1
+    assert len([c for c in rekognition.calls if c[0] == "detect_faces"]) == 1
 
 
 def test_worker_dying_mid_job_is_picked_up_after_the_lease(rekognition, queue):
@@ -197,7 +198,7 @@ def test_uploader_deletes_photo_hidden_at_once_then_fully_cleaned(rekognition, q
     register(album_id, face_jpeg("alice"))
     photo_id, index_job = upload(album_id, face_jpeg("alice", "bob"))
     run(index_job)
-    assert len(rekognition.collections[f"glimpse-dev-{album_id}"]) == 2
+    assert matches(album_id) == [(USER_A, photo_id)]
 
     status, body = call(photos, DELETE_PHOTO, path={"albumId": album_id, "photoId": photo_id})
     assert (status, body["status"]) == (202, "DELETING")
@@ -209,8 +210,7 @@ def test_uploader_deletes_photo_hidden_at_once_then_fully_cleaned(rekognition, q
 
     assert run(f"delete-photo-{photo_id}") == {f"delete-photo-{photo_id}": "DELETED"}
     assert photo_item(album_id, photo_id)["status"] == "DELETED"
-    assert rekognition.collections[f"glimpse-dev-{album_id}"] == {}
-    assert not [i for i in table().scan()["Items"] if i["SK"].startswith(keys.FACE_PREFIX)]
+    assert matches(album_id) == []
     assert bucket_keys(keys.photo_object_key(album_id, photo_id)) == []
 
     # Asking again gives the same answer and creates no new work.
@@ -248,16 +248,37 @@ def test_delete_while_indexing_never_revives_photo(rekognition, queue):
     assert photo_item(album_id, photo_id)["status"] == "DELETED"
 
 
-def test_faces_from_an_interrupted_index_attempt_are_removed(rekognition, queue):
+def test_faces_indexed_before_consent_only_matching_are_removed(rekognition, queue):
+    """Photos analyzed by the old design have Collection faces and FaceMap entries."""
     album_id = new_album()
     photo_id, index_job = upload(album_id, face_jpeg("alice"))
     run(index_job)
-    # Simulate faces indexed by an attempt that never wrote its FaceMap.
-    table().delete_item(Key={"PK": keys.album_pk(album_id),
-                             "SK": keys.face_sk(job_item(index_job)["indexedFaceIds"][0])})
+    collection = f"glimpse-dev-{album_id}"
+    rekognition.collections[collection] = {"old-face-1": ("alice", photo_id), "old-face-2": ("bob", photo_id)}
+    table().update_item(Key={"PK": keys.album_pk(album_id), "SK": keys.META},
+                        UpdateExpression="SET collectionId = :c", ExpressionAttributeValues={":c": collection})
+    table().put_item(Item={"PK": keys.album_pk(album_id), "SK": keys.face_sk("old-face-1"), "faceId": "old-face-1",
+                           "photoId": photo_id})
+    # old-face-2 stands for a face an interrupted attempt indexed but never mapped.
+    table().update_item(Key={"PK": keys.job_pk(index_job), "SK": keys.META},
+                        UpdateExpression="SET indexedFaceIds = :ids", ExpressionAttributeValues={":ids": ["old-face-2"]})
+
     call(photos, DELETE_PHOTO, path={"albumId": album_id, "photoId": photo_id})
     run(f"delete-photo-{photo_id}")
-    assert rekognition.collections[f"glimpse-dev-{album_id}"] == {}
+    assert rekognition.collections[collection] == {}
+    assert not [i for i in table().scan()["Items"] if i["SK"].startswith(keys.FACE_PREFIX)]
+
+
+def test_new_member_matching_flows_through_the_queue(rekognition, queue):
+    album_id = new_album()
+    photo_id, index_job = upload(album_id, face_jpeg("alice"))
+    run(index_job)
+    register(album_id, face_jpeg("alice"), match=False)
+    profile = table().get_item(Key={"PK": keys.album_pk(album_id), "SK": keys.profile_sk(USER_A)})["Item"]
+    job_id = f"match-profile-{profile['referenceId']}"
+    assert dispatcher(stream_insert(job_id), None) == {"sent": 1}
+    assert worker({"Records": receive(queue)}, None) == {"batchItemFailures": []}
+    assert matches(album_id) == [(USER_A, photo_id)]
 
 
 def test_unconfirmed_uploads_are_cleaned_after_a_day(rekognition, queue):
