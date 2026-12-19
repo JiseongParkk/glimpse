@@ -17,7 +17,22 @@ interface GlimpseRepository {
 
     /** Request URL → PUT original → complete. Safe to call again with the same [requestId]. */
     suspend fun upload(albumId: String, file: PhotoFile, requestId: String, onStep: (UploadStep) -> Unit)
+
+    // Accounts and sharing (M2). Preview mode has no server, so these are unavailable there.
+    suspend fun signUp(email: String, password: String): Unit = throw previewOnly()
+    suspend fun confirmSignUp(email: String, code: String): Unit = throw previewOnly()
+    suspend fun resendCode(email: String): Unit = throw previewOnly()
+    suspend fun forgotPassword(email: String): Unit = throw previewOnly()
+    suspend fun confirmForgotPassword(email: String, code: String, newPassword: String): Unit = throw previewOnly()
+    suspend fun albumDetail(albumId: String): AlbumDetail = throw previewOnly()
+    suspend fun createInvite(albumId: String): Invite = throw previewOnly()
+    suspend fun revokeInvite(albumId: String, inviteId: String): Unit = throw previewOnly()
+    suspend fun acceptInvite(token: String): Album = throw previewOnly()
+    suspend fun leaveAlbum(albumId: String): Unit = throw previewOnly()
 }
+
+private fun previewOnly() =
+    GlimpseException("PREVIEW_MODE", "서버에 연결한 뒤 사용할 수 있어요.", retryable = false)
 
 class RemoteGlimpseRepository(private val session: Session, private val api: GlimpseApi) : GlimpseRepository {
     override val isRemote = true
@@ -47,6 +62,27 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
         onStep(UploadStep.CONFIRMING)
         io { api.complete(albumId, ticket.photoId, requestId) }
     }
+
+    override suspend fun signUp(email: String, password: String) = io { session.signUp(email, password) }
+
+    override suspend fun confirmSignUp(email: String, code: String) = io { session.confirmSignUp(email, code) }
+
+    override suspend fun resendCode(email: String) = io { session.resendCode(email) }
+
+    override suspend fun forgotPassword(email: String) = io { session.forgotPassword(email) }
+
+    override suspend fun confirmForgotPassword(email: String, code: String, newPassword: String) =
+        io { session.confirmForgotPassword(email, code, newPassword) }
+
+    override suspend fun albumDetail(albumId: String) = io { api.albumDetail(albumId) }
+
+    override suspend fun createInvite(albumId: String) = io { api.createInvite(albumId) }
+
+    override suspend fun revokeInvite(albumId: String, inviteId: String) = io { api.revokeInvite(albumId, inviteId) }
+
+    override suspend fun acceptInvite(token: String) = io { api.acceptInvite(token) }
+
+    override suspend fun leaveAlbum(albumId: String) = io { api.leaveAlbum(albumId) }
 
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) {
         try {
