@@ -1,0 +1,142 @@
+"""Album API: POST /albums, GET /albums, GET /albums/{albumId} (design section 08).
+
+M1 scope: albums become ACTIVE immediately. The Rekognition Collection and the
+PROVISIONING step are added with face search (M3); invites and leaving come in M2.
+"""
+
+import uuid
+
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+
+from common import keys
+from common.access import require_member
+from common.aws import dynamodb, dynamodb_resource, table, table_name, to_ddb
+from common.http import (
+    ApiError,
+    decode_cursor,
+    encode_cursor,
+    iso,
+    make_handler,
+    now,
+    request_id_field,
+    string_field,
+)
+
+# Album IDs are derived from (user, requestId) so a retried create returns the
+# same album without a separate idempotency record.
+ALBUM_NAMESPACE = uuid.UUID("6f1b8f0e-5d0c-4b8e-9c55-3f3a1c2d7e10")
+TITLE_MAX_LENGTH = 50
+
+
+def create_album(request):
+    user_id = request.user_id
+    data = request.json()
+    title = string_field(data, "title", TITLE_MAX_LENGTH, strip=True)
+    request_id = request_id_field(data)
+    album_id = str(uuid.uuid5(ALBUM_NAMESPACE, f"album:{user_id}:{request_id}"))
+    pk = keys.album_pk(album_id)
+    created_at = iso(now())
+    album = {
+        "PK": pk,
+        "SK": keys.META,
+        "albumId": album_id,
+        "ownerId": user_id,
+        "title": title,
+        "status": "ACTIVE",
+        "indexRevision": 0,
+        "createdAt": created_at,
+    }
+    owner = {
+        "PK": pk,
+        "SK": keys.member_sk(user_id),
+        "albumId": album_id,
+        "userId": user_id,
+        "role": "OWNER",
+        "status": "ACTIVE",
+        "joinedAt": created_at,
+        "GSI1PK": keys.user_gsi_pk(user_id),
+        "GSI1SK": keys.album_gsi_sk(album_id),
+    }
+    try:
+        dynamodb().transact_write_items(
+            TransactItems=[
+                {"Put": {"TableName": table_name(), "Item": to_ddb(album),
+                         "ConditionExpression": "attribute_not_exists(PK)"}},
+                {"Put": {"TableName": table_name(), "Item": to_ddb(owner),
+                         "ConditionExpression": "attribute_not_exists(PK)"}},
+            ]
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        existing = table().get_item(Key={"PK": pk, "SK": keys.META}, ConsistentRead=True).get("Item")
+        if not existing:
+            raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
+        if existing["ownerId"] != user_id or existing["title"] != title:
+            raise ApiError(409, "IDEMPOTENCY_CONFLICT", "같은 requestId로 다른 내용의 요청을 보냈습니다.")
+        album = existing
+    return 202, {"albumId": album_id, "status": album["status"]}
+
+
+def _batch_get_albums(album_ids: list) -> dict:
+    if not album_ids:
+        return {}
+    pending = {table_name(): {
+        "Keys": [{"PK": keys.album_pk(album_id), "SK": keys.META} for album_id in album_ids],
+        "ConsistentRead": True,
+    }}
+    found = {}
+    for _ in range(5):
+        response = dynamodb_resource().batch_get_item(RequestItems=pending)
+        for item in response.get("Responses", {}).get(table_name(), []):
+            found[item["albumId"]] = item
+        pending = response.get("UnprocessedKeys") or {}
+        if not pending:
+            return found
+    raise ApiError(503, "SERVICE_UNAVAILABLE", "잠시 후 다시 시도해 주세요.", retryable=True)
+
+
+def list_albums(request):
+    user_id = request.user_id
+    query = {
+        "IndexName": "GSI1",
+        "KeyConditionExpression": Key("GSI1PK").eq(keys.user_gsi_pk(user_id)),
+        "Limit": request.limit(),
+    }
+    token = request.query("nextToken")
+    if token:
+        query["ExclusiveStartKey"] = decode_cursor(token, {"GSI1PK": keys.user_gsi_pk(user_id)})
+    response = table().query(**query)
+    memberships = [item for item in response.get("Items", []) if item.get("status") == "ACTIVE"]
+    albums = _batch_get_albums([item["albumId"] for item in memberships])
+    items = []
+    for membership in memberships:
+        album = albums.get(membership["albumId"])
+        if not album or album.get("status") == "DELETED":
+            continue
+        items.append({
+            "albumId": album["albumId"],
+            "title": album["title"],
+            "status": album["status"],
+            "role": membership["role"],
+        })
+    last_key = response.get("LastEvaluatedKey")
+    return 200, {"items": items, "nextToken": encode_cursor(last_key) if last_key else None}
+
+
+def get_album(request):
+    album, membership = require_member(request.path_id("albumId"), request.user_id)
+    return 200, {
+        "albumId": album["albumId"],
+        "title": album["title"],
+        "status": album["status"],
+        "role": membership["role"],
+    }
+
+
+handler = make_handler({
+    "POST /albums": create_album,
+    "GET /albums": list_albums,
+    "GET /albums/{albumId}": get_album,
+})
