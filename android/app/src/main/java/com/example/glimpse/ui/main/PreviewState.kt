@@ -13,6 +13,11 @@ import androidx.lifecycle.ViewModel
  * created albums, friends, requests and profile photo. Nothing is sent to a server.
  */
 class PreviewViewModel : ViewModel() {
+    val state = GlassSessionState()
+}
+
+class GlassSessionState {
+    var nickname by mutableStateOf("나")
     val albums = mutableStateListOf<DemoAlbum>().apply { addAll(initialDemoAlbums()) }
     val requests = mutableStateListOf<DemoRequest>()
     val friends = mutableStateListOf<String>()
@@ -22,8 +27,13 @@ class PreviewViewModel : ViewModel() {
     /** Adds a new empty album at the top. The title is trimmed; an invalid title is ignored. */
     fun createAlbum(title: String) {
         if (!isValidAlbumTitle(title)) return
-        albums.add(0, DemoAlbum(nextId, title.trim(), 1, emptyList()))
+        albums.add(0, DemoAlbum(nextId.toString(), title.trim(), 1, emptyList()))
         nextId += 1
+    }
+
+    fun renameAlbum(albumId: String, title: String) {
+        val index = albums.indexOfFirst { it.id == albumId }
+        if (index >= 0) albums[index] = albums[index].copy(title = title)
     }
 
     fun accept(request: DemoRequest) {

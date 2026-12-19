@@ -223,3 +223,25 @@ def test_photo_cursor_from_another_album_is_rejected(album_id):
     token = encode_cursor({"PK": "ALBUM#other", "SK": "PHOTO#x"})
     status, error = call(photos, LIST, path={"albumId": album_id}, query={"nextToken": token})
     assert (status, error["code"]) == (400, "INVALID_CURSOR")
+
+
+def test_photo_organize_date_edit_and_reset(album_id):
+    _, upload = request_upload(album_id)
+    photo_id = upload["photoId"]
+    put_object(album_id, photo_id, JPEG)
+    complete(album_id, photo_id)
+    before = photo_item(album_id, photo_id)
+    route = "PUT /albums/{albumId}/photos/{photoId}/date"
+    path = {"albumId": album_id, "photoId": photo_id}
+    assert call(photos, route, user=USER_B, path=path, body={"organizeDate": None})[0] == 404
+    assert call(photos, route, path=path, body={"organizeDate": "2025-02-29"})[0] == 400
+    table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+    table.put_item(Item={"PK": keys.album_pk(album_id), "SK": keys.member_sk(USER_B),
+                         "status": "ACTIVE", "role": "MEMBER", "userId": USER_B})
+    assert call(photos, route, user=USER_B, path=path, body={"organizeDate": None})[0] == 403
+    for day in ("2024-02-29", None):
+        assert call(photos, route, path=path, body={"organizeDate": day})[0] == 200
+        [row] = call(photos, LIST, path={"albumId": album_id})[1]["items"]
+        assert row["organizeDate"] == day
+        assert row["createdAt"] == before["createdAt"]
+        assert photo_item(album_id, photo_id)["versionId"] == before["versionId"]

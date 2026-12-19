@@ -5,6 +5,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.glimpse.ui.main.DemoAlbum
+import com.example.glimpse.ui.main.DemoPhoto
+import com.example.glimpse.ui.main.GlassSessionState
+import com.example.glimpse.ui.album.uploadDay
 import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumDetail
 import com.example.glimpse.data.AlbumActivity
@@ -57,6 +61,14 @@ sealed interface DownloadState {
     data class Failed(override val photoId: String, val message: String) : DownloadState
 }
 
+data class PhotoDateDraft(
+    val albumId: String,
+    val photos: List<AlbumPhoto>,
+    val changes: Map<String, String?> = emptyMap(),
+    val saving: Boolean = false,
+    val error: String? = null,
+)
+
 sealed interface UploadState {
     data object Idle : UploadState
     data object Reading : UploadState
@@ -68,6 +80,19 @@ sealed interface UploadState {
 /** Screen state that must outlive rotation, including an upload in progress. */
 class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() {
     val isRemote: Boolean get() = repository.isRemote
+    var signedInEmail by mutableStateOf(repository.accountEmail.orEmpty())
+        private set
+    var glassSession = GlassSessionState()
+        private set
+
+    suspend fun glassAlbum(album: Album): DemoAlbum {
+        val photos = repository.photos(album.id).map { photo ->
+            DemoPhoto(photo.id, photo.organizeDate ?:
+                uploadDay(photo.createdAt), photo.displayUrl)
+        }
+        return DemoAlbum(album.id, album.title,
+            repository.albumDetail(album.id).memberCount, photos)
+    }
 
     var signedIn by mutableStateOf(repository.isSignedIn)
         private set
@@ -89,6 +114,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         viewModelScope.launch {
             signInState = try {
                 repository.signIn(email, password)
+                signedInEmail = email.trim()
                 signedIn = true
                 refreshAlbums()
                 ActionState.Idle
@@ -130,6 +156,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         repository.confirmSignUp(email, code)
         repository.signIn(email, password)
     }) {
+        signedInEmail = email.trim()
         signedIn = true
         refreshAlbums()
     }
@@ -193,6 +220,43 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         private set
     var leaveState by mutableStateOf<ActionState>(ActionState.Idle)
         private set
+
+    var renameTarget by mutableStateOf<String?>(null)
+        private set
+    var renameState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    fun openRename(albumId: String) {
+        if (renameState == ActionState.Busy) return
+        renameState = ActionState.Idle
+        renameTarget = albumId
+    }
+
+    fun dismissRename() {
+        if (renameState != ActionState.Busy) renameTarget = null
+    }
+
+    fun renameAlbum(title: String) {
+        val albumId = renameTarget ?: return
+        if (renameState == ActionState.Busy) return
+        val session = glassSession
+        renameState = ActionState.Busy
+        viewModelScope.launch {
+            try {
+                val saved = repository.renameAlbum(albumId, title)
+                if (glassSession !== session) return@launch
+                (albums as? Loadable.Ready)?.let { current ->
+                    albums = Loadable.Ready(current.value.map { if (it.id == albumId) it.copy(title = saved) else it })
+                }
+                renameTarget = null
+                renameState = ActionState.Idle
+            } catch (error: GlimpseException) {
+                if (glassSession !== session) return@launch
+                renameState = ActionState.Failed(error.message, error.code)
+                handle(error)
+            }
+        }
+    }
 
     fun openSettings(albumId: String) {
         if (detailAlbumId != albumId) {
@@ -486,7 +550,93 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         }
     }
 
+    var dateDraft by mutableStateOf<PhotoDateDraft?>(null)
+        private set
+    private var dateJob: Job? = null
+
+    fun editDates(albumId: String, rows: List<AlbumPhoto>) {
+        if (dateDraft?.saving != true && rows.isNotEmpty()) dateDraft = PhotoDateDraft(albumId, rows)
+    }
+
+    fun dismissDates() {
+        if (dateDraft?.saving != true) dateDraft = null
+    }
+
+    fun stageDate(ids: Set<String>, day: String?) {
+        val draft = dateDraft ?: return
+        if (draft.saving) return
+        val changes = draft.changes.toMutableMap()
+        for (photo in draft.photos.filter { it.id in ids }) {
+            if (photo.organizeDate == day) changes.remove(photo.id) else changes[photo.id] = day
+        }
+        dateDraft = draft.copy(changes = changes, error = null)
+    }
+
+    fun commitDates() {
+        val draft = dateDraft ?: return
+        if (draft.saving || draft.changes.isEmpty()) return
+        dateDraft = draft.copy(saving = true, error = null)
+        dateJob = viewModelScope.launch {
+            val saved = mutableSetOf<String>()
+            var message = ""
+            for ((id, day) in draft.changes) {
+                try {
+                    repository.setPhotoDate(draft.albumId, id, day)
+                    saved.add(id)
+                } catch (error: GlimpseException) {
+                    if (error.code == "SESSION_EXPIRED") {
+                        handle(error)
+                        return@launch
+                    }
+                    message = error.message
+                }
+            }
+            fun updated(photo: AlbumPhoto) =
+                if (photo.id in saved) photo.copy(organizeDate = draft.changes[photo.id]) else photo
+            if (photosAlbumId == draft.albumId) (photos as? Loadable.Ready)?.let { current ->
+                photos = Loadable.Ready(current.value.map(::updated))
+            }
+            val remaining = draft.changes - saved
+            dateDraft = if (remaining.isEmpty()) null else draft.copy(
+                photos = draft.photos.map(::updated), changes = remaining,
+                error = "날짜 변경 실패 ${remaining.size}장 · $message",
+            )
+        }
+    }
+
+    var batchSave by mutableStateOf<BatchSaveProgress?>(null)
+        private set
+    private var batchJob: Job? = null
+
+    fun saveOriginals(albumId: String, ids: List<String>, write: (DownloadedPhoto) -> Unit) {
+        if (batchSave?.busy == true || !signedIn || faceAlbumId != albumId) return
+        val results = (search as? Loadable.Ready)?.value?.photos ?: return
+        val targets = batchTargets(ids, results.map { it.id })
+        if (targets.isEmpty()) return
+        val initial = BatchSaveProgress(albumId, targets.size)
+        batchSave = initial
+        batchJob = viewModelScope.launch {
+            try {
+                saveBatch(targets, initial, save = { id ->
+                    val original = repository.downloadPhoto(albumId, id)
+                    withContext(Dispatchers.IO) { write(original) }
+                }, onProgress = { batchSave = it })
+            } catch (error: GlimpseException) {
+                handle(error)
+            }
+        }
+    }
+
     fun signOut() {
+        dateJob?.cancel()
+        dateDraft = null
+        batchJob?.cancel()
+        batchSave = null
+        renameTarget = null
+        renameState = ActionState.Idle
+        signedInEmail = ""
+        createdDraft = null
+        glassSession = GlassSessionState()
         repository.signOut()
         ThumbnailCache.clear()
         photosJob?.cancel()
@@ -529,13 +679,25 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         }
     }
 
+    var createdDraft by mutableStateOf<String?>(null)
+        private set
+
     fun createAlbum(title: String, requestId: String, onCreated: (String) -> Unit) {
         if (createState == ActionState.Busy) return
         createState = ActionState.Busy
         viewModelScope.launch {
             createState = try {
                 val albumId = repository.createAlbum(title, requestId)
-                albums = Loadable.Ready(repository.albums())
+                val known = (albums as? Loadable.Ready)?.value.orEmpty()
+                val fresh = try {
+                    repository.albums()
+                } catch (error: GlimpseException) {
+                    if (error.code == "SESSION_EXPIRED") throw error
+                    known
+                }
+                val created = Album(albumId, title, "ACTIVE", "OWNER")
+                albums = Loadable.Ready(if (fresh.any { it.id == albumId }) fresh else listOf(created) + fresh)
+                createdDraft = requestId
                 onCreated(albumId)
                 ActionState.Idle
             } catch (error: GlimpseException) {

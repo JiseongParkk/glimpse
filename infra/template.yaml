@@ -497,6 +497,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: GET
             Path: /albums
+        RenameAlbum:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/title
         GetAlbum:
           Type: HttpApi
           Properties:
@@ -581,6 +587,12 @@ Resources:
             ApiId: !Ref HttpApi
             Method: DELETE
             Path: /albums/{albumId}/photos/{photoId}
+        SetOrganizeDate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /albums/{albumId}/photos/{photoId}/date
         RetryAnalysis:
           Type: HttpApi
           Properties:

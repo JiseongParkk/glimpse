@@ -167,3 +167,16 @@ def test_two_accounts_see_each_others_uploads(album_id):
 
     _, listing = call(photos, "GET /albums/{albumId}/photos", user=USER_A, path={"albumId": album_id})
     assert [item["photoId"] for item in listing["items"]] == [upload["photoId"]]
+
+
+def test_only_owner_renames_and_member_sees_new_title(album_id):
+    path = {"albumId": album_id}
+    route = "PUT /albums/{albumId}/title"
+    payload = {"title": "전주 Trip 2027"}
+    token = token_of(invite(album_id)[1])
+    assert accept(token)[0] == 200
+    assert call(albums, route, user=USER_B, path=path, body=payload)[0] == 403
+    assert call(albums, route, user=USER_C, path=path, body=payload)[0] == 404
+    assert call(albums, route, user=USER_A, path=path, body=payload)[0] == 200
+    assert call(albums, GET, user=USER_B, path=path)[1]["title"] == payload["title"]
+    assert call(albums, "GET /albums", user=USER_B)[1]["items"][0]["title"] == payload["title"]

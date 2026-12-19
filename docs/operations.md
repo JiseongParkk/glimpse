@@ -10,13 +10,47 @@ function Get-Output($key) {
 }
 ```
 
+## Learner Lab 세션을 다시 켰을 때
+
+Lab 세션이 끝났다가 다시 켜지면 스택은 남아 있어도 아래 두 가지가 바뀌어 있을 수 있다(2026-12-06 확인). 둘 다 CloudFormation 기록과 실제 상태가 달라진 것이라 `sam deploy`가 "변경 없음"으로 보고 고쳐 주지 않는다.
+
+| 증상 | 원인 | 확인 |
+| --- | --- | --- |
+| `sam deploy`가 `S3 Bucket does not exist`로 실패 | SAM이 코드를 올리는 버킷(`aws-sam-cli-managed-default` 스택의 `SourceBucket`)이 사라짐 | `aws s3api head-bucket --bucket <이름>` |
+| 사진이 계속 `QUEUED`, 삭제한 앨범이 계속 `DELETING`, Job이 `DISPATCHED`에서 멈춤, smoke test의 Worker·AT-10·AT-12 항목만 실패 | Worker(SQS)와 Dispatcher(DynamoDB 스트림) 트리거가 `Disabled`로 바뀜. 메시지는 큐에 쌓여만 있다 | 아래 1번 |
+
+세션을 켠 뒤 배포나 시연 전에 다음을 한 번 실행한다.
+
+1. 트리거 상태 확인. 둘 다 `Enabled`여야 한다:
+   ```powershell
+   aws lambda list-event-source-mappings --region $region `
+     --query "EventSourceMappings[?contains(FunctionArn, '$stack')].[FunctionArn, State]" --output text
+   ```
+2. `Disabled`가 있으면 다시 켠다. 켜지면 쌓여 있던 메시지를 바로 처리한다:
+   ```powershell
+   aws lambda list-event-source-mappings --region $region `
+     --query "EventSourceMappings[?contains(FunctionArn, '$stack') && State=='Disabled'].UUID" --output text |
+     ForEach-Object { $_ -split "\s+" } | Where-Object { $_ -and $_ -ne "None" } |
+     ForEach-Object { aws lambda update-event-source-mapping --uuid $_ --enabled --region $region --query State --output text }
+   ```
+3. 배포할 때 버킷이 없다는 오류가 나면 같은 이름으로 다시 만든 뒤 `sam deploy`를 다시 실행한다:
+   ```powershell
+   $bucket = aws cloudformation describe-stacks --stack-name aws-sam-cli-managed-default --region $region `
+     --query "Stacks[0].Outputs[?OutputKey=='SourceBucket'].OutputValue" --output text
+   aws s3api create-bucket --bucket $bucket --region $region
+   aws s3api put-bucket-versioning --bucket $bucket --versioning-configuration Status=Enabled
+   aws s3api put-public-access-block --bucket $bucket --public-access-block-configuration `
+     BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+   ```
+   `us-east-1`이 아닌 리전이면 `create-bucket`에 `--create-bucket-configuration LocationConstraint=$region`을 더한다.
+
 ## 작업이 흐르는 길
 
 API가 상태 변경과 Job을 함께 기록하면 Dispatcher가 SQS(`glimpse-dev-jobs`)로 보내고 Worker가 처리한다. 자세한 규칙은 [backend/README.md](../backend/README.md#작업-전달과-삭제-m4)에 있다.
 
 | Job 상태 | 뜻 | 할 일 |
 | --- | --- | --- |
-| `PENDING` / `DISPATCHED` | 큐로 가는 중 | 없음. 1분 안에 Dispatcher가 처리 |
+| `PENDING` / `DISPATCHED` | 큐로 가는 중 | 없음. 1분 안에 Dispatcher가 처리. 몇 분 넘게 그대로면 [트리거가 꺼졌는지](#learner-lab-세션을-다시-켰을-때) 확인 |
 | `RUNNING` | Worker가 처리 중 | 없음. 리스가 끝나면 자동 재전달 |
 | `RETRY_WAIT` | 일시 오류, 다시 시도 예정 | 없음. 원인은 `lastError` |
 | `SUCCEEDED` / `FAILED` | 완료. `FAILED`는 이미지 자체 문제(재시도해도 같음) | 없음 |

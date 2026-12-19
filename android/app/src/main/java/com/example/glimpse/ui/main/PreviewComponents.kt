@@ -45,6 +45,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.glimpse.ui.photo.RemoteThumbnail
 import com.example.glimpse.ui.theme.TextPrimary
 
 /** Liquid glass card with 26dp corners. Nothing is opaque: the wallpaper shows through. */
@@ -132,7 +133,11 @@ fun AlbumStack(photos: List<DemoPhoto>) {
                     .size(46.dp, 56.dp)
                     .graphicsLayer { rotationZ = angles[i] },
                 radius = 12.dp,
-            ) {}
+            ) {
+                photos.getOrNull(i)?.let { photo ->
+                    RemoteThumbnail(photo.label, photo.url, "앨범 표지", Modifier.size(46.dp, 56.dp))
+                }
+            }
         }
     }
 }

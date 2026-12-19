@@ -4,6 +4,9 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,7 +25,17 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import com.example.glimpse.ui.ActionState
+import com.example.glimpse.ui.Loadable
+import com.example.glimpse.ui.GlimpseViewModel
+import com.example.glimpse.data.GlimpseException
+import com.example.glimpse.ui.album.JoinWithLinkButton
+import com.example.glimpse.ui.auth.ProfilePasswordReset
+import java.util.UUID
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -68,14 +81,35 @@ private val MaxContentWidth = 320.dp
  * (tab, open screens, open sheet) is kept with rememberSaveable. Both survive a rotation.
  */
 @Composable
-fun PreviewApp() {
-    val state: PreviewViewModel = viewModel()
-    val albums = state.albums
+fun PreviewApp(remote: GlimpseViewModel? = null, onOpenAlbum: (String) -> Unit = {},
+               onShareAlbum: (String) -> Unit = {}) {
+    val state = remote?.glassSession ?: viewModel<PreviewViewModel>().state
+    val listing = remote?.albums
+    val entries = (listing as? Loadable.Ready)?.value.orEmpty()
+    var details by remember(listing) { mutableStateOf(emptyMap<String, DemoAlbum>()) }
+    var failed by remember(listing) { mutableStateOf(false) }
+    LaunchedEffect(listing, remote) {
+        if (remote != null) for (entry in entries) {
+            try {
+                details = details + (entry.id to remote.glassAlbum(entry))
+            } catch (error: GlimpseException) {
+                if (error.code == "SESSION_EXPIRED") { remote.signOut(); break }
+                failed = true
+            }
+        }
+    }
+    val albums = if (remote == null) state.albums.toList() else entries.map {
+        details[it.id] ?: DemoAlbum(it.id, it.title, null, emptyList())
+    }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var openId by rememberSaveable { mutableIntStateOf(-1) }
+    var openId by rememberSaveable { mutableStateOf("") }
     var pickerTitle by rememberSaveable { mutableStateOf("") }
     var showAddAlbum by rememberSaveable { mutableStateOf(false) }
     var showPhotoSheet by rememberSaveable { mutableStateOf(false) }
+    var draftId by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(remote?.createdDraft, draftId) {
+        if (remote != null && draftId.isNotEmpty() && remote.createdDraft == draftId) showAddAlbum = false
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // The picker lives here so it is still alive after the sheet closes.
@@ -136,12 +170,25 @@ fun PreviewApp() {
                             0 -> HomeTab(
                                 albums = albums,
                                 photo = state.profilePhoto,
-                                onProfile = { tab = 4 },
+                                onProfile = { tab = 4 }, preview = remote == null,
+                                overviewReady = remote == null || (listing is Loadable.Ready && details.size == entries.size),
+                                overviewError = failed || listing is Loadable.Failed,
+                                onRetry = { remote?.refreshAlbums() },
+                                onOpenAlbum = onOpenAlbum,
                             )
                             1 -> AlbumsTab(
                                 albums = albums,
-                                onOpen = { openId = it; push("detail") },
-                                onAdd = { showAddAlbum = true },
+                                onOpen = { if (remote != null) onOpenAlbum(it) else { openId = it; push("detail") } },
+                                onAdd = {
+                                    remote?.resetCreateState()
+                                    draftId = "album-${UUID.randomUUID()}"
+                                    showAddAlbum = true
+                                },
+                                loading = listing == Loadable.Loading, error = (listing as? Loadable.Failed)?.message,
+                                tools = { if (remote != null) {
+                                    JoinWithLinkButton(remote)
+                                    RaisedButton("새로고침", remote::refreshAlbums, primary = false, compact = true)
+                                } },
                             )
                             2 -> NotificationsTab(
                                 requests = state.requests,
@@ -152,13 +199,15 @@ fun PreviewApp() {
                             3 -> FriendsTab(
                                 friends = state.friends,
                                 onInvite = { push("friend_search") },
-                                onShare = { push("share") },
+                                onShare = { push(if (remote == null) "share" else "invite_album") },
                             )
                             else -> ProfileTab(
                                 photo = state.profilePhoto,
                                 onPhotoClick = { showPhotoSheet = true },
                                 onEdit = { push("edit_profile") },
-                                onPassword = { push("change_password") },
+                                onPassword = { remote?.clearAuthErrors(); push("change_password") },
+                                account = remote?.signedInEmail, nickname = state.nickname,
+                                onLogout = remote?.let { it::signOut },
                             )
                         }
                         "detail" -> if (album != null) {
@@ -166,8 +215,12 @@ fun PreviewApp() {
                                 album = album,
                                 onBack = { pop() },
                                 onShare = { push("share_album") },
+                                onSettings = { push("album_settings") },
                                 onAddPhoto = { pickerTitle = album.title; push("picker") },
                             )
+                        }
+                        "album_settings" -> if (album != null) {
+                            PreviewAlbumSettings(album, onBack = { pop() }, onRename = { state.renameAlbum(album.id, it) })
                         }
                         "share_album" -> ShareScreen(
                             friends = state.friends,
@@ -181,9 +234,17 @@ fun PreviewApp() {
                             presetAlbumId = null,
                             onBack = { pop() },
                         )
-                        "friend_search" -> FriendSearchScreen(onBack = { pop() })
-                        "edit_profile" -> EditProfileScreen(photo = state.profilePhoto, onBack = { pop() })
-                        "change_password" -> ChangePasswordScreen(onBack = { pop() })
+                        "invite_album" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ScreenHeader("앨범 초대", onBack = { pop() })
+                            val owned = entries.filter { it.role == "OWNER" }
+                            if (owned.isEmpty()) Text("직접 만든 앨범에서 초대 링크를 발급할 수 있어요.", color = TextPrimary)
+                            owned.forEach { album -> RaisedButton(album.title, { onShareAlbum(album.id) }) }
+                            if (remote != null) JoinWithLinkButton(remote)
+                        }
+                        "friend_search" -> FriendSearchScreen(onBack = { pop() }, onAlbumInvite = remote?.let { { push("invite_album") } })
+                        "edit_profile" -> EditProfileScreen(photo = state.profilePhoto, onBack = { pop() }, account = remote?.signedInEmail, initialName = state.nickname, onSave = { state.nickname = it })
+                        "change_password" -> if (remote != null) ProfilePasswordReset(remote) { pop() } else ChangePasswordScreen(onBack = { pop() })
                     }
                 }
                 if (current == null) {
@@ -197,10 +258,13 @@ fun PreviewApp() {
         }
         if (showAddAlbum) {
             AddAlbumSheet(
-                onDismiss = { showAddAlbum = false },
+                onDismiss = { if (remote?.createState != ActionState.Busy) showAddAlbum = false },
+                serverState = remote?.createState,
                 onCreate = { name ->
-                    state.createAlbum(name)
-                    showAddAlbum = false
+                    if (remote == null) {
+                        state.createAlbum(name)
+                        showAddAlbum = false
+                    } else remote.createAlbum(name, draftId) {}
                 },
             )
         }
@@ -285,17 +349,15 @@ fun PreviewBottomBar(
 
 /** Sheet for a new album. The name is trimmed and may be up to 50 characters, like on the server. */
 @Composable
-fun AddAlbumSheet(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
-    var name by rememberSaveable { mutableStateOf("") }
-    val length = albumTitleLength(name)
+fun AddAlbumSheet(onDismiss: () -> Unit, serverState: ActionState? = null, onCreate: (String) -> Unit) {
+    val name = rememberTextFieldState()
+    val title = name.text.toString().trim()
+    val length = title.codePointCount(0, title.length)
+    val busy = serverState == ActionState.Busy
     val tooLong = length > PREVIEW_TITLE_MAX_LENGTH
     GlassSheetOverlay(onDismiss = onDismiss) {
         Text("새 앨범 만들기", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-        GlassField(
-            value = name,
-            onValueChange = { name = it },
-            placeholder = "앨범 이름",
-        )
+        GlassNameField(name, label = "앨범 이름", enabled = !busy)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Text(
                 "$length/$PREVIEW_TITLE_MAX_LENGTH",
@@ -303,12 +365,13 @@ fun AddAlbumSheet(onDismiss: () -> Unit, onCreate: (String) -> Unit) {
                 color = if (tooLong) Danger else TextMuted,
             )
         }
-        Text(stringResource(R.string.albums_preview_notice), fontSize = 10.5.sp, color = TextMuted)
+        if (serverState is ActionState.Failed) Text(serverState.message, color = Danger)
+        if (serverState == null) Text(stringResource(R.string.albums_preview_notice), fontSize = 10.5.sp, color = TextMuted)
         RaisedButton(
-            text = "만들기",
-            onClick = { onCreate(name) },
+            text = if (busy) "만드는 중…" else "만들기",
+            onClick = { onCreate(title) },
             modifier = Modifier.fillMaxWidth(),
-            enabled = isValidAlbumTitle(name),
+            enabled = length > 0 && !tooLong && !busy,
         )
     }
 }

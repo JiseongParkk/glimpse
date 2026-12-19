@@ -81,7 +81,7 @@ def create_album(request):
         existing = table().get_item(Key={"PK": pk, "SK": keys.META}, ConsistentRead=True).get("Item")
         if not existing:
             raise ApiError(409, "CONFLICT", "다른 요청과 충돌했습니다. 다시 시도해 주세요.", retryable=True)
-        if existing["ownerId"] != user_id or existing["title"] != title:
+        if existing["ownerId"] != user_id or existing.get("creationTitle", existing["title"]) != title:
             raise ApiError(409, "IDEMPOTENCY_CONFLICT", "같은 requestId로 다른 내용의 요청을 보냈습니다.")
         album = existing
     return 202, {"albumId": album_id, "status": album["status"]}
@@ -160,6 +160,28 @@ def get_album(request):
     }
 
 
+def rename_album(request):
+    album_id = request.path_id("albumId")
+    _, member = require_member(album_id, request.user_id)
+    if member["role"] != "OWNER":
+        raise ApiError(403, "FORBIDDEN", "앨범 소유자만 이름을 변경할 수 있습니다.")
+    title = string_field(request.json(), "title", TITLE_MAX_LENGTH, strip=True)
+    try:
+        # Preserve the original title for retries of POST /albums, including older albums.
+        table().update_item(
+            Key={"PK": keys.album_pk(album_id), "SK": keys.META},
+            UpdateExpression="SET creationTitle = if_not_exists(creationTitle, #t), #t = :title",
+            ConditionExpression="#s = :active AND ownerId = :owner",
+            ExpressionAttributeNames={"#t": "title", "#s": "status"},
+            ExpressionAttributeValues={":title": title, ":active": "ACTIVE", ":owner": request.user_id},
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise not_found() from error
+        raise
+    return 200, {"albumId": album_id, "title": title}
+
+
 def delete_album(request):
     """Owner only. Access ends at once; the worker removes everything (UC-12, AT-12)."""
     user_id = request.user_id
@@ -203,6 +225,7 @@ handler = make_handler({
     "GET /albums": list_albums,
     "GET /albums/{albumId}": get_album,
     "GET /albums/{albumId}/activity": album_activity,
+    "PUT /albums/{albumId}/title": rename_album,
     "DELETE /albums/{albumId}": delete_album,
     **members.ROUTES,
 })
