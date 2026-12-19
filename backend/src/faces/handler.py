@@ -4,7 +4,10 @@ POST   /albums/{albumId}/face-profile/uploads  URL for the caller's own referenc
 PUT    /albums/{albumId}/face-profile          consent + verify exactly one face → READY
 GET    /albums/{albumId}/face-profile          caller's profile status
 DELETE /albums/{albumId}/face-profile          revoke: search blocked at once, reference deleted
-POST   /albums/{albumId}/searches              photos in this album where the caller was found
+POST   /albums/{albumId}/searches              photos in this album where the caller was found,
+                                               plus "is this you?" candidates (issue #22)
+PUT    /albums/{albumId}/face-profile/matches/{photoId}
+                                               confirm / reject a candidate, or add a photo by hand
 
 A profile belongs to one album and one user. Only members with a READY profile
 are ever looked for in photos (consent-only matching, common/matching.py); the
@@ -22,7 +25,7 @@ from common.access import require_member
 from common.aws import bucket_name, dynamodb, s3, table, table_name, to_ddb
 from common.faces import CONSENT_VERSION, revoke_profile
 from common.http import ApiError, bad_request, iso, iso_after, make_handler, now
-from common.matching import MIN_FACE_CONFIDENCE
+from common.matching import CANDIDATE, CONFIRMED, MANUAL, MIN_FACE_CONFIDENCE, MINE, REJECTED, record_match, tier
 from common.storage import (
     ANALYSIS_PENDING_STATUSES,
     FILE_SIGNATURES,
@@ -262,34 +265,113 @@ def search(request):
               "indexRevision": int(album.get("indexRevision", 0))}
 
     # Matches are kept per album (AT-07) and count only for the current reference photo.
-    best = {}
-    for match in _my_matches(album_id, user_id):
-        if match.get("referenceVersionId") != profile["versionId"]:
-            continue
-        similarity = float(match["similarity"])
-        if similarity > best.get(match["photoId"], (0, None))[0]:
-            best[match["photoId"]] = (similarity, int(match["photoGeneration"]))
-    photos = _batch_get([{"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)} for photo_id in best])
+    current = {
+        match["photoId"]: match for match in _my_matches(album_id, user_id)
+        if match.get("referenceVersionId") == profile["versionId"] and tier(match)
+    }
+    photos = _batch_get([{"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)} for photo_id in current])
     usable = {
         photo["photoId"]: photo for photo in photos
-        if photo.get("status") == "READY" and int(photo.get("generation", 0)) == best[photo["photoId"]][1]
+        if photo.get("status") == "READY" and int(photo.get("generation", 0)) == int(current[photo["photoId"]]["photoGeneration"])
     }
 
     # Re-check right before answering: leaving or revoking during the search wins (SD-05 step 8).
     require_member(album_id, user_id)
     _require_ready_profile(album_id, user_id)
-    ranked = sorted(usable, key=lambda photo_id: best[photo_id][0], reverse=True)
+
+    def score(photo_id):
+        similarity = current[photo_id].get("similarity")
+        return float(similarity) if similarity is not None else -1.0  # added by hand: last
+
+    mine = sorted((p for p in usable if tier(current[p]) == MINE), key=score, reverse=True)
+    candidates = sorted((p for p in usable if tier(current[p]) == CANDIDATE), key=score, reverse=True)
     result["items"] = [
         {
             "photoId": photo_id,
             # A ranking value, not a probability or an identity check (section 01).
-            "similarity": round(best[photo_id][0], 1),
+            "similarity": round(score(photo_id), 1) if score(photo_id) >= 0 else None,
+            "confirmed": current[photo_id].get("decision") == CONFIRMED,
             "createdAt": usable[photo_id]["createdAt"],
             "displayUrl": presigned_get(usable[photo_id]),
         }
-        for photo_id in ranked
+        for photo_id in mine
+    ]
+    # "Is this me?" (issue #22): best first, a few at a time; no score is shown for them.
+    result["candidateCount"] = len(candidates)
+    result["candidates"] = [
+        {
+            "photoId": photo_id,
+            "createdAt": usable[photo_id]["createdAt"],
+            "displayUrl": presigned_get(usable[photo_id]),
+            "faceBox": _face_box(current[photo_id].get("faceBox")),
+        }
+        for photo_id in candidates[:CANDIDATE_LIMIT]
     ]
     return 200, result
+
+
+CANDIDATE_LIMIT = 10
+DECISIONS = (CONFIRMED, REJECTED, None)
+
+
+def _face_box(box):
+    if not box:
+        return None
+    return {side.lower(): float(box[side]) for side in ("Left", "Top", "Width", "Height") if side in box}
+
+
+def decide_match(request):
+    """PUT /albums/{albumId}/face-profile/matches/{photoId}  {"decision": "CONFIRMED" | "REJECTED" | null}
+
+    CONFIRMED on a candidate makes it mine; CONFIRMED on a photo with no match is
+    "I am in this photo" (added by hand). REJECTED hides a candidate for good.
+    null undoes the last decision (a hand-added photo is removed again).
+    """
+    user_id = request.user_id
+    album_id = request.path_id("albumId")
+    photo_id = request.path_id("photoId")
+    body = request.json()
+    if "decision" not in body or body["decision"] not in DECISIONS:
+        raise bad_request("INVALID_DECISION", "decision은 CONFIRMED, REJECTED 또는 null이어야 해요.")
+    decision = body["decision"]
+
+    require_member(album_id, user_id)
+    profile = _require_ready_profile(album_id, user_id)
+    photo = table().get_item(Key={"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)},
+                             ConsistentRead=True).get("Item")
+    if not photo or photo.get("status") != "READY":
+        raise ApiError(404, "NOT_FOUND", "사진을 찾을 수 없어요.")
+    match_key = {"PK": keys.album_pk(album_id), "SK": keys.match_sk(user_id, photo_id)}
+    match = table().get_item(Key=match_key, ConsistentRead=True).get("Item")
+    if match and (match.get("referenceVersionId") != profile["versionId"]
+                  or int(match.get("photoGeneration", -1)) != int(photo.get("generation", 0))):
+        match = None  # left over from an older reference photo or analysis: does not count
+
+    if match is None:
+        if decision != CONFIRMED:
+            raise ApiError(404, "NOT_FOUND", "확인할 후보가 없어요.")
+        if not record_match(album_id, profile, photo, None, manual=True):
+            raise ApiError(409, "CONFLICT", "얼굴 등록이나 사진이 바뀌었어요. 다시 시도해 주세요.", retryable=True)
+    elif decision != CONFIRMED and match.get("source") == MANUAL:
+        table().delete_item(Key=match_key)  # undoing "I am in this photo"
+    else:
+        update = ("SET #decision = :d" if decision else "REMOVE #decision")
+        try:
+            table().update_item(
+                Key=match_key,
+                UpdateExpression=update,
+                ConditionExpression="referenceVersionId = :v",
+                ExpressionAttributeNames={"#decision": "decision"},
+                ExpressionAttributeValues={":v": profile["versionId"], **({":d": decision} if decision else {})},
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            raise ApiError(409, "CONFLICT", "얼굴 등록이 바뀌었어요. 다시 찾아 주세요.", retryable=True)
+
+    stored = table().get_item(Key=match_key, ConsistentRead=True).get("Item")
+    return 200, {"photoId": photo_id, "decision": (stored or {}).get("decision"),
+                 "inMyPhotos": bool(stored and tier(stored) == MINE)}
 
 
 handler = make_handler({
@@ -298,4 +380,5 @@ handler = make_handler({
     "GET /albums/{albumId}/face-profile": get_profile,
     "DELETE /albums/{albumId}/face-profile": delete_profile,
     "POST /albums/{albumId}/searches": search,
+    "PUT /albums/{albumId}/face-profile/matches/{photoId}": decide_match,
 })

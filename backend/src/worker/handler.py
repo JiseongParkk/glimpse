@@ -238,8 +238,8 @@ def _index_photo(job: dict, token: str) -> str:
     if face_count:
         for profile in ready_profiles(album_id):
             reference = read_version(profile["referenceKey"], profile["versionId"])
-            similarity = compare(reference, content)
-            if similarity is not None and record_match(album_id, profile, photo, similarity):
+            found = compare(reference, content)
+            if found is not None and record_match(album_id, profile, photo, *found):
                 matched += 1
 
     status = "READY" if face_count else "NO_FACE"
@@ -330,10 +330,10 @@ def _match_profile(job: dict, token: str) -> str:
     # job; photos still QUEUED are included here too, so no photo falls between the two.
     matched = 0
     with ThreadPoolExecutor(max_workers=MATCH_THREADS) as pool:
-        for photo, similarity in pool.map(score, photos):
-            if similarity is None:
+        for photo, found in pool.map(score, photos):
+            if found is None:
                 continue
-            if record_match(album_id, profile, photo, similarity):
+            if record_match(album_id, profile, photo, *found):
                 matched += 1
                 continue
             current = table().get_item(Key=profile_key, ConsistentRead=True).get("Item") or {}

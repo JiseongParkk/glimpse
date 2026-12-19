@@ -43,6 +43,10 @@ interface GlimpseRepository {
     suspend fun deleteFace(albumId: String): Unit = throw previewOnly()
     suspend fun searchMyPhotos(albumId: String): SearchResult = throw previewOnly()
 
+    /** "나 맞아요" / "아니에요" / "여기 나도 있어요", or undo with null. True when now in my photos. */
+    suspend fun decideMatch(albumId: String, photoId: String, decision: MatchDecision?): Boolean =
+        throw previewOnly()
+
     /** The confirmed original, checked against its checksum (screen S06, AT-08). */
     suspend fun downloadPhoto(albumId: String, photoId: String): DownloadedPhoto = throw previewOnly()
 
@@ -128,6 +132,9 @@ class RemoteGlimpseRepository(private val session: Session, private val api: Gli
     override suspend fun deleteFace(albumId: String) = io { api.deleteProfile(albumId) }
 
     override suspend fun searchMyPhotos(albumId: String) = io { api.search(albumId) }
+
+    override suspend fun decideMatch(albumId: String, photoId: String, decision: MatchDecision?) =
+        io { api.decideMatch(albumId, photoId, decision) }
 
     override suspend fun downloadPhoto(albumId: String, photoId: String) =
         io { api.fetchOriginal(api.downloadTicket(albumId, photoId)) }

@@ -66,6 +66,8 @@ internal fun PhotoViewerDialog(
     onLocationRequested: () -> Unit,
     onSave: (write: ((ByteArray) -> Unit)?) -> Unit,
     onClose: () -> Unit,
+    /** Extra actions under the download button, e.g. "여기 나도 있어요". */
+    extra: (@Composable () -> Unit)? = null,
 ) {
     var confirm by rememberSaveable(photoId) { mutableStateOf(false) }
     val resolver = LocalContext.current.contentResolver
@@ -133,6 +135,7 @@ internal fun PhotoViewerDialog(
                         Text(stringResource(R.string.download_original))
                     }
                 }
+                extra?.invoke()
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     if (canDelete) {
                         OutlinedButton(

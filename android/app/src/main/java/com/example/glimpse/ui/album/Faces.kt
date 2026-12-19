@@ -106,9 +106,26 @@ internal fun MyPhotosTab(
 
 @Composable
 private fun SearchResults(model: GlimpseViewModel, album: Album, onOpen: (String) -> Unit) {
+    val ready = (model.search as? Loadable.Ready)?.value
+    // "혹시 이 사진에도 있나요?" sits on top of the results, so nobody has to look for it (issue #22).
+    if (ready != null) {
+        CandidateDeck(
+            candidates = ready.candidates,
+            remaining = ready.candidateCount,
+            lastDecision = model.lastDecision?.takeIf { it.albumId == album.id },
+            error = model.decisionError,
+            onDecide = { candidate, decision -> model.decideCandidate(album.id, candidate, decision) },
+            onUndo = model::undoDecision,
+            onDismissError = model::dismissDecisionError,
+        )
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(R.string.my_photos_found_title), style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.weight(1f))
+        Text(
+            if (ready != null) stringResource(R.string.my_photos_found_title_count, ready.photos.size)
+            else stringResource(R.string.my_photos_found_title),
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.weight(1f),
+        )
         TextButton(onClick = { model.searchMyPhotos(album.id) }, enabled = model.search != Loadable.Loading) {
             Text(stringResource(R.string.search_again))
         }
@@ -128,7 +145,10 @@ private fun SearchResults(model: GlimpseViewModel, album: Album, onOpen: (String
             }
             if (result.truncated) Notice(stringResource(R.string.search_truncated_notice))
             if (result.photos.isEmpty()) {
-                Text(stringResource(R.string.search_no_results))
+                Text(stringResource(
+                    if (result.candidates.isNotEmpty()) R.string.search_no_results_with_candidates
+                    else R.string.search_no_results
+                ))
             } else {
                 Text(stringResource(R.string.search_result_count, result.photos.size),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -191,7 +211,8 @@ private fun SelectableResults(model: GlimpseViewModel, albumId: String, photos: 
 private fun FoundGrid(photos: List<FoundPhoto>, selecting: Boolean, selected: Set<String>,
                       onOpen: (String) -> Unit, onToggle: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Ordered by similarity; the value itself is a ranking, not a probability (section 01).
+        // Ordered by similarity, then confirmed and hand-added ones; the value is a ranking,
+        // not a probability (section 01), and is never shown.
         photos.chunked(3).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEach { photo ->

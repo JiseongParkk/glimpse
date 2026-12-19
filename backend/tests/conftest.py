@@ -100,15 +100,27 @@ def aws(monkeypatch):
 
 
 def face_jpeg(*people: str) -> bytes:
-    """A JPEG-looking test image whose 'faces' the fake Rekognition can read back."""
+    """A JPEG-looking test image whose 'faces' the fake Rekognition can read back.
+
+    "alice~85" is alice's face, but one CompareFaces scores at 85 (a side view)."""
     return b"\xff\xd8\xff\xe0" + b"PEOPLE:" + ",".join(people).encode() + b";" + os.urandom(16)
 
 
-def _people(image_bytes: bytes) -> list:
+def _faces(image_bytes: bytes) -> list:
+    """[(name, fixed score or None)] for each face in a face_jpeg image."""
     if b"PEOPLE:" not in image_bytes:
         return []
     raw = image_bytes.split(b"PEOPLE:", 1)[1].split(b";", 1)[0].decode()
-    return [name for name in raw.split(",") if name]
+    faces = []
+    for label in raw.split(","):
+        if label:
+            name, _, score = label.partition("~")
+            faces.append((name, float(score) if score else None))
+    return faces
+
+
+def _people(image_bytes: bytes) -> list:
+    return [name for name, _ in _faces(image_bytes)]
 
 
 class FakeRekognition:
@@ -144,12 +156,16 @@ class FakeRekognition:
             self._raise(self.fail_next.pop(0))
         if not source:
             self._raise("InvalidParameterException")
-        similarity = 99.0 - 0.5 * (len(target) - 1)
-        matches = [{"Similarity": similarity, "Face": {"Confidence": 99.0}}
-                   for person in target if person == source[0]]
-        unmatched = [{"Confidence": 99.0} for person in target if person != source[0]]
-        if similarity < SimilarityThreshold:
-            matches = []
+        faces = _faces(TargetImage["Bytes"])
+        default = 99.0 - 0.5 * (len(target) - 1)
+        matches, unmatched = [], []
+        for index, (person, score) in enumerate(faces):
+            box = {"Left": 0.1 * index, "Top": 0.2, "Width": 0.1, "Height": 0.15}
+            similarity = score if score is not None else default
+            if person == source[0] and similarity >= SimilarityThreshold:
+                matches.append({"Similarity": similarity, "Face": {"Confidence": 99.0, "BoundingBox": box}})
+            else:
+                unmatched.append({"Confidence": 99.0, "BoundingBox": box})
         return {"FaceMatches": matches, "UnmatchedFaces": unmatched}
 
     def delete_collection(self, CollectionId):

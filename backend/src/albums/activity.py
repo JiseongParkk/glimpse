@@ -15,6 +15,7 @@ from boto3.dynamodb.conditions import Key
 from common import keys
 from common.access import require_member
 from common.aws import table
+from common.matching import MINE, tier
 from common.storage import VISIBLE_STATUSES
 
 
@@ -57,7 +58,8 @@ def album_activity(request):
         photo = photos.get(match.get("photoId"))
         if not profile or not photo or photo.get("status") != "READY" \
                 or match.get("referenceVersionId") != profile.get("versionId") \
-                or int(match.get("photoGeneration", -1)) != int(photo.get("generation", 0)):
+                or int(match.get("photoGeneration", -1)) != int(photo.get("generation", 0)) \
+                or tier(match) != MINE:  # unconfirmed candidates are not counted (issue #22)
             continue
         appears.setdefault(match["userId"], set()).add(match["photoId"])
 

@@ -13,12 +13,14 @@ import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumDetail
 import com.example.glimpse.data.AlbumActivity
 import com.example.glimpse.data.AlbumPhoto
+import com.example.glimpse.data.CandidatePhoto
 import com.example.glimpse.data.DownloadedPhoto
 import com.example.glimpse.data.FACE_CONSENT_VERSION
 import com.example.glimpse.data.FaceProfile
 import com.example.glimpse.data.GlimpseException
 import com.example.glimpse.data.GlimpseRepository
 import com.example.glimpse.data.Invite
+import com.example.glimpse.data.MatchDecision
 import com.example.glimpse.data.PhotoFile
 import com.example.glimpse.data.SearchResult
 import com.example.glimpse.data.UploadStep
@@ -471,6 +473,9 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         if (faceAlbumId != albumId) {
             faceAlbumId = albumId
             search = null
+            lastDecision = null
+            decisionError = null
+            manualAdd = ManualAddState.Idle
             faceRegistration = UploadState.Idle
             faceDeleteState = ActionState.Idle
         }
@@ -546,6 +551,132 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
                 // The profile changed elsewhere (revoked, left): show the registration prompt again.
                 if (error.code == "PROFILE_REQUIRED") openFace(albumId)
                 Loadable.Failed(error.message)
+            }
+        }
+    }
+
+    // ----- "혹시 이 사진에도 있나요?" candidates (issue #22) -----
+
+    /** The last swipe or button press on a candidate, kept so it can be undone. */
+    var lastDecision by mutableStateOf<CandidateDecision?>(null)
+        private set
+    var decisionError by mutableStateOf<String?>(null)
+        private set
+    private val deciding = mutableSetOf<String>()
+
+    /**
+     * "나 맞아요" (CONFIRMED) or "아니에요" (REJECTED). The card leaves at once and a confirmed
+     * photo joins my photos; a failed request puts everything back.
+     */
+    fun decideCandidate(albumId: String, candidate: CandidatePhoto, decision: MatchDecision) {
+        val current = (search as? Loadable.Ready)?.value ?: return
+        if (faceAlbumId != albumId || !deciding.add(candidate.id)) return
+        decisionError = null
+        search = Loadable.Ready(applyDecision(current, candidate, decision))
+        lastDecision = CandidateDecision(albumId, candidate, decision)
+        viewModelScope.launch {
+            try {
+                repository.decideMatch(albumId, candidate.id, decision)
+                val after = (search as? Loadable.Ready)?.value
+                // Only the best ten are sent at a time: fetch the next ones once these are done.
+                if (after != null && after.candidates.isEmpty() && after.candidateCount > 0) refreshCandidates(albumId)
+            } catch (error: GlimpseException) {
+                handle(error)
+                (search as? Loadable.Ready)?.let { search = Loadable.Ready(revertDecision(it.value, candidate, decision)) }
+                if (lastDecision?.candidate?.id == candidate.id) lastDecision = null
+                decisionError = error.message
+            } finally {
+                deciding.remove(candidate.id)
+            }
+        }
+    }
+
+    /** Undo the last candidate decision: the card comes back on top. */
+    fun undoDecision() {
+        val last = lastDecision ?: return
+        if (faceAlbumId != last.albumId || search !is Loadable.Ready) {
+            lastDecision = null // the result it belonged to is gone (new face, new search)
+            return
+        }
+        if (!deciding.add(last.candidate.id)) return
+        lastDecision = null
+        decisionError = null
+        (search as? Loadable.Ready)?.let { search = Loadable.Ready(revertDecision(it.value, last.candidate, last.decision)) }
+        viewModelScope.launch {
+            try {
+                repository.decideMatch(last.albumId, last.candidate.id, null)
+            } catch (error: GlimpseException) {
+                handle(error)
+                (search as? Loadable.Ready)?.let {
+                    search = Loadable.Ready(applyDecision(it.value, last.candidate, last.decision))
+                }
+                decisionError = error.message
+            } finally {
+                deciding.remove(last.candidate.id)
+            }
+        }
+    }
+
+    fun dismissDecisionError() {
+        decisionError = null
+    }
+
+    var manualAdd by mutableStateOf<ManualAddState>(ManualAddState.Idle)
+        private set
+
+    /** "여기 나도 있어요" from the photo viewer: a photo the search missed goes into my photos. */
+    fun addToMyPhotos(albumId: String, photo: AlbumPhoto) {
+        if (manualAdd is ManualAddState.Busy) return
+        manualAdd = ManualAddState.Busy(photo.id)
+        viewModelScope.launch {
+            manualAdd = try {
+                repository.decideMatch(albumId, photo.id, MatchDecision.CONFIRMED)
+                if (faceAlbumId == albumId) refreshSearch(albumId) // keeps the tab counts right
+                ManualAddState.Added(photo.id)
+            } catch (error: GlimpseException) {
+                handle(error)
+                if (error.code == "PROFILE_REQUIRED") openFace(albumId)
+                ManualAddState.Failed(photo.id, error.message)
+            }
+        }
+    }
+
+    /** Undo "여기 나도 있어요" right after it was pressed. */
+    fun undoAddToMyPhotos(albumId: String, photoId: String) {
+        if (manualAdd !is ManualAddState.Added) return
+        manualAdd = ManualAddState.Busy(photoId)
+        viewModelScope.launch {
+            manualAdd = try {
+                repository.decideMatch(albumId, photoId, null)
+                if (faceAlbumId == albumId) refreshSearch(albumId)
+                ManualAddState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ManualAddState.Failed(photoId, error.message)
+            }
+        }
+    }
+
+    fun resetManualAdd() {
+        if (manualAdd !is ManualAddState.Busy) manualAdd = ManualAddState.Idle
+    }
+
+    /** True when [photoId] is already in my photos as far as the last search knows. */
+    fun isInMyPhotos(albumId: String, photoId: String): Boolean =
+        faceAlbumId == albumId && (search as? Loadable.Ready)?.value?.photos?.any { it.id == photoId } == true
+
+    /** Search again, keeping the last result on screen until the new one arrives. */
+    private fun refreshSearch(albumId: String) {
+        if (search !is Loadable.Ready) searchMyPhotos(albumId) else refreshCandidates(albumId)
+    }
+
+    private fun refreshCandidates(albumId: String) {
+        viewModelScope.launch {
+            try {
+                val fresh = repository.searchMyPhotos(albumId)
+                if (faceAlbumId == albumId && search is Loadable.Ready) search = Loadable.Ready(fresh)
+            } catch (error: GlimpseException) {
+                handle(error)
             }
         }
     }
@@ -660,6 +791,9 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         faceRegistration = UploadState.Idle
         faceDeleteState = ActionState.Idle
         search = null
+        lastDecision = null
+        decisionError = null
+        manualAdd = ManualAddState.Idle
         deleteAlbumState = ActionState.Idle
         deletePhotoState = ActionState.Idle
         retryAnalysisState = ActionState.Idle
