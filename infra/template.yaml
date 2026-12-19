@@ -38,10 +38,19 @@ Parameters:
     Description: >
       Optional address that receives alarm emails (DLQ, worker errors, stuck
       jobs). Leave empty to keep the alarms visible in CloudWatch only.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    Description: >
+      Monthly cost budget for the whole account (USD). AlarmEmail gets a mail
+      at 80% of actual and 100% of forecast spend. 0 skips the budget. A budget
+      only warns; it never stops anything (design section 20).
 
 Conditions:
   CreateRoles: !Equals [!Ref ExistingLambdaRole, ""]
   NotifyByEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+  CreateBudget: !Not [!Equals [!Ref MonthlyBudgetUsd, 0]]
 
 Globals:
   Function:
@@ -612,8 +621,8 @@ Resources:
     Properties:
       Handler: worker.handler.handler
       Description: Runs queued Jobs - face indexing, photo/album deletion, profile cleanup
-      # No reserved concurrency: Learner Lab accounts have too low a limit to reserve any.
-      # MaximumConcurrency on the queue keeps Rekognition calls modest instead.
+      # MaximumConcurrency on the queue (5) already caps this function and its
+      # Rekognition calls; reserved concurrency would add nothing to that.
       Timeout: 60 # design section 20
       Role: !If
         - CreateRoles
@@ -787,6 +796,37 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: !If [NotifyByEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${AWS::StackName}-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers: !If
+        - NotifyByEmail
+        - - Notification:
+              NotificationType: ACTUAL
+              ComparisonOperator: GREATER_THAN
+              Threshold: 80
+              ThresholdType: PERCENTAGE
+            Subscribers:
+              - SubscriptionType: EMAIL
+                Address: !Ref AlarmEmail
+          - Notification:
+              NotificationType: FORECASTED
+              ComparisonOperator: GREATER_THAN
+              Threshold: 100
+              ThresholdType: PERCENTAGE
+            Subscribers:
+              - SubscriptionType: EMAIL
+                Address: !Ref AlarmEmail
+        - !Ref AWS::NoValue
 
 Outputs:
   ApiUrl:

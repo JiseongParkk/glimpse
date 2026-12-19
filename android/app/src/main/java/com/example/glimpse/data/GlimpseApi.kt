@@ -38,6 +38,32 @@ class GlimpseApi(
         }
     }
 
+    fun downloadTicket(albumId: String, photoId: String): DownloadTicket {
+        val json = call("GET", "/albums/${segment(albumId)}/photos/${segment(photoId)}/download")
+        return DownloadTicket(
+            url = json.getString("downloadUrl"),
+            fileName = json.optString("fileName", "glimpse-$photoId.jpg"),
+            mimeType = json.optString("mimeType", "image/jpeg"),
+            checksumSha256 = json.getString("checksumSha256"),
+        )
+    }
+
+    /** Fetches the original from S3 (signed URL, no token) and refuses anything but the confirmed bytes. */
+    fun fetchOriginal(ticket: DownloadTicket): DownloadedPhoto {
+        val response = try {
+            transport.execute("GET", ticket.url, emptyMap(), null)
+        } catch (_: IOException) {
+            throw GlimpseException.network()
+        }
+        if (response.status !in 200..299) {
+            throw GlimpseException("DOWNLOAD_FAILED", "원본을 받지 못했어요. 다시 시도해 주세요.", retryable = true, status = response.status)
+        }
+        if (sha256Base64(response.body) != ticket.checksumSha256) {
+            throw GlimpseException("CHECKSUM_MISMATCH", "받은 파일이 원본과 달라요. 다시 시도해 주세요.", retryable = true)
+        }
+        return DownloadedPhoto(ticket.fileName, ticket.mimeType, response.body)
+    }
+
     /** Hides the photo at once; the server removes the file and face data afterwards (202). */
     fun deletePhoto(albumId: String, photoId: String) {
         call("DELETE", "/albums/${segment(albumId)}/photos/${segment(photoId)}")

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.glimpse.data.Album
 import com.example.glimpse.data.AlbumDetail
 import com.example.glimpse.data.AlbumPhoto
+import com.example.glimpse.data.DownloadedPhoto
 import com.example.glimpse.data.FACE_CONSENT_VERSION
 import com.example.glimpse.data.FaceProfile
 import com.example.glimpse.data.GlimpseException
@@ -41,6 +42,20 @@ sealed interface InviteState {
     data class Failed(val message: String) : InviteState
 }
 
+/** Saving one photo's original; every state names the photo it belongs to. */
+sealed interface DownloadState {
+    val photoId: String?
+
+    data object Idle : DownloadState {
+        override val photoId: String? = null
+    }
+    data class Busy(override val photoId: String) : DownloadState
+    data class Ready(override val photoId: String, val file: DownloadedPhoto) : DownloadState
+    data class ChoosingLocation(override val photoId: String, val file: DownloadedPhoto) : DownloadState
+    data class Saved(override val photoId: String) : DownloadState
+    data class Failed(override val photoId: String, val message: String) : DownloadState
+}
+
 sealed interface UploadState {
     data object Idle : UploadState
     data object Reading : UploadState
@@ -65,9 +80,6 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         private set
     var photos by mutableStateOf<Loadable<List<AlbumPhoto>>>(Loadable.Loading)
         private set
-    var upload by mutableStateOf<UploadState>(UploadState.Idle)
-        private set
-
     private var photosJob: Job? = null
 
     fun signIn(email: String, password: String) {
@@ -301,6 +313,55 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         }
     }
 
+    // ----- Saving an original (screen S06, FR-09) -----
+
+    var download by mutableStateOf<DownloadState>(DownloadState.Idle)
+        private set
+
+    /** Fetch and check the original first; the screen then asks where to save it. */
+    fun downloadPhoto(albumId: String, photoId: String) {
+        if (download is DownloadState.Busy) return
+        download = DownloadState.Busy(photoId)
+        viewModelScope.launch {
+            download = try {
+                DownloadState.Ready(photoId, repository.downloadPhoto(albumId, photoId))
+            } catch (error: GlimpseException) {
+                handle(error)
+                DownloadState.Failed(photoId, error.message)
+            }
+        }
+    }
+
+    /** Called right before the save dialog opens, so rotation does not open it twice. */
+    fun downloadLocationRequested() {
+        (download as? DownloadState.Ready)?.let { download = DownloadState.ChoosingLocation(it.photoId, it.file) }
+    }
+
+    /**
+     * [write] stores the bytes where the user chose (null: the user cancelled). "Saved" is shown
+     * only after the write succeeded (design section 16).
+     */
+    fun saveDownload(write: ((ByteArray) -> Unit)?) {
+        val pending = download as? DownloadState.ChoosingLocation ?: return
+        if (write == null) {
+            download = DownloadState.Idle
+            return
+        }
+        download = DownloadState.Busy(pending.photoId)
+        viewModelScope.launch {
+            download = try {
+                withContext(Dispatchers.IO) { write(pending.file.bytes) }
+                DownloadState.Saved(pending.photoId)
+            } catch (_: Exception) {
+                DownloadState.Failed(pending.photoId, "기기에 저장하지 못했어요. 저장 공간을 확인하고 다시 시도해 주세요.")
+            }
+        }
+    }
+
+    fun resetDownload() {
+        if (download !is DownloadState.Busy) download = DownloadState.Idle
+    }
+
     // ----- Face profile and my-photo search (M3, screens S05 and S03 "내 사진") -----
 
     var faceAlbumId by mutableStateOf<String?>(null)
@@ -407,7 +468,8 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         albums = Loadable.Loading
         photos = Loadable.Loading
         photosAlbumId = null
-        upload = UploadState.Idle
+        uploads = emptyList()
+        uploadsAlbumId = null
         createState = ActionState.Idle
         detailAlbumId = null
         detail = Loadable.Loading
@@ -422,6 +484,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         search = null
         deleteAlbumState = ActionState.Idle
         deletePhotoState = ActionState.Idle
+        download = DownloadState.Idle
         // A pending invite stays, so the next account to sign in can still accept it.
     }
 
@@ -471,38 +534,67 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         }
     }
 
-    /** [read] runs on a background thread; the same [requestId] is reused when the user retries. */
-    fun upload(albumId: String, requestId: String, read: () -> PhotoFile) {
-        if (upload is UploadState.Reading || upload is UploadState.InProgress) return
-        upload = UploadState.Reading
-        viewModelScope.launch {
-            upload = try {
-                val file = withContext(Dispatchers.IO) {
-                    try {
-                        read()
-                    } catch (error: GlimpseException) {
-                        throw error
-                    } catch (_: Exception) {
-                        throw GlimpseException("READ_FAILED", "사진을 읽지 못했어요. 다른 사진을 선택해 주세요.", false)
-                    }
-                }
-                repository.upload(albumId, file, requestId) { step -> upload = UploadState.InProgress(step) }
-                loadPhotos(albumId)
-                UploadState.Done
-            } catch (error: GlimpseException) {
-                handle(error)
-                UploadState.Failed(error.message, error.retryable)
-            }
+    // ----- Several photos at once (screen S04) -----
+
+    /** Picked photos with their own progress; survives rotation and leaving the screen mid-upload. */
+    var uploads by mutableStateOf<List<UploadItem>>(emptyList())
+        private set
+    var uploadRunning by mutableStateOf(false)
+        private set
+    private var uploadsAlbumId: String? = null
+
+    /** A new pick for [albumId]. Ignored while uploading, so the running list never changes under it. */
+    fun selectUploads(albumId: String, uris: List<String>) {
+        if (uploadRunning) return
+        val current = if (uploadsAlbumId == albumId) uploads else emptyList()
+        uploadsAlbumId = albumId
+        uploads = mergeSelection(current, uris)
+    }
+
+    fun removeUpload(uri: String) {
+        if (!uploadRunning) uploads = uploads.filterNot { it.uri == uri }
+    }
+
+    /** Opening the upload screen for another album starts empty; the same album keeps its list. */
+    fun openUploads(albumId: String) {
+        if (!uploadRunning && uploadsAlbumId != albumId) {
+            uploadsAlbumId = albumId
+            uploads = emptyList()
         }
     }
 
-    private var uploadKey: String? = null
+    fun clearUploads() {
+        if (!uploadRunning) uploads = emptyList()
+    }
 
-    /** Clears the previous result when the user picks a different photo; rotation keeps it. */
-    fun prepareUpload(selectionKey: String) {
-        if (selectionKey == uploadKey) return
-        uploadKey = selectionKey
-        if (upload !is UploadState.Reading && upload !is UploadState.InProgress) upload = UploadState.Idle
+    /** Uploads every waiting or retryable photo, or just [only]. [read] runs on a background thread. */
+    fun startUploads(albumId: String, only: String? = null, read: (String) -> PhotoFile) {
+        if (uploadRunning || uploadsAlbumId != albumId) return
+        uploadRunning = true
+        viewModelScope.launch {
+            try {
+                runUploads(uploads, only, update = { uri, state ->
+                    uploads = uploads.map { if (it.uri == uri) it.copy(state = state) else it }
+                }) { item, onStep ->
+                    val file = withContext(Dispatchers.IO) {
+                        try {
+                            read(item.uri)
+                        } catch (error: GlimpseException) {
+                            throw error
+                        } catch (_: Exception) {
+                            throw GlimpseException("READ_FAILED", "사진을 읽지 못했어요. 다른 사진을 선택해 주세요.", false)
+                        }
+                    }
+                    repository.upload(albumId, file, item.requestId, onStep)
+                }
+            } catch (error: GlimpseException) {
+                handle(error)
+            } finally {
+                uploadRunning = false
+            }
+            // Refresh only the album still on screen; the user may have moved on meanwhile.
+            if (signedIn && photosAlbumId == albumId && uploads.any { it.state == UploadState.Done }) loadPhotos(albumId)
+        }
     }
 
     private fun handle(error: GlimpseException) {

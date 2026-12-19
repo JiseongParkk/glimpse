@@ -63,21 +63,40 @@ API가 상태 변경과 Job을 함께 기록하면 Dispatcher가 SQS(`glimpse-de
 
 설계서 19절 제안대로 시연이 끝나면 모든 데이터를 지운다.
 
-1. 앱에서 소유자가 각 앨범을 **앨범 설정 → 앨범 삭제**로 지우거나, 그냥 스택을 통째로 지운다.
-2. 스택 삭제 전에 버킷을 비워야 한다(버전 관리 버킷이라 모든 버전 삭제 필요):
+버전 관리 버킷의 모든 버전과 실행 중에 만든 Rekognition Collection은 `sam delete`만으로 지워지지 않는다. [infra/teardown.py](../infra/teardown.py)가 순서대로 처리하고 확인까지 한다.
+
+1. 먼저 무엇이 있는지 본다(삭제하지 않음):
    ```powershell
-   $bucket = Get-Output PhotoBucketName
-   python -c "import boto3; boto3.resource('s3').Bucket('$bucket').object_versions.delete()"
+   python infra\teardown.py --stack $stack --region $region
    ```
-3. Rekognition Collection은 스택 밖에서 만들어졌으므로 따로 지운다:
+2. 팀원과 시연 종료를 확인한 뒤 삭제한다. 되돌릴 수 없다:
    ```powershell
-   aws rekognition list-collections --region $region --query "CollectionIds[?starts_with(@, 'glimpse-dev-')]" --output text |
-     ForEach-Object { $_ -split "\s+" } | Where-Object { $_ } |
-     ForEach-Object { aws rekognition delete-collection --collection-id $_ --region $region }
+   python infra\teardown.py --stack $stack --region $region --yes
    ```
-4. 스택 삭제: `sam delete --stack-name $stack --region $region`
-5. 확인: `aws rekognition list-collections`, `aws s3 ls`, `aws cloudformation list-stacks --stack-status-filter DELETE_COMPLETE`에 남은 것이 없는지 본다.
+   S3 모든 버전·삭제 마커 → Collection → 스택 순으로 지우고, 스택·버킷·테이블·큐·사용자 풀·로그 그룹·Collection이 모두 없으면 `Nothing left`를 출력한다. 하나라도 남으면 목록을 보여 주고 1로 끝난다.
+3. 다시 시연하려면 `sam deploy`부터 새로 한다. 사용자 풀이 새로 만들어지므로 앱의 `glimpse.cognitoClientId`와 API 주소를 바꾸고 계정을 다시 만든다.
 
 ## 비용
 
 모두 사용량 과금이며 시연 규모에서는 대부분 프리 티어 안이다. 주의할 것은 Rekognition(사진 분석·검색 호출 수)과 Dispatcher의 1분 주기 실행(월 약 4만 3천 회, Lambda 프리 티어 안)이다. Learner Lab은 크레딧이 소진되면 계정이 멈추므로 시연이 끝나면 위 절차로 바로 지운다.
+
+### 비용 통제 (설계서 20절)
+
+| 장치 | 설정 | 위치 |
+| --- | --- | --- |
+| 예산 | 계정 월 `MonthlyBudgetUsd`(기본 10달러). `AlarmEmail`이 있으면 실제 80%, 예상 100%에 메일. 0이면 만들지 않음 | `CostBudget` |
+| API 제한 | 초당 10건, 순간 20건 | `HttpApi` 기본 경로 설정 |
+| Worker 동시 실행 | SQS 이벤트 최대 동시 5개(Rekognition 호출량 제한) | `WorkerFunction` 이벤트 |
+| 로그 보관 | 모든 함수 14일 | `*LogGroup` |
+
+예산은 알림만 보내고 사용을 멈추지 않는다. Worker는 SQS 최대 동시 실행 5로 이미 묶여 있어 예약 동시 실행을 따로 두지 않았다. API 함수는 API 제한이 호출 수를 막는다.
+
+### 실제 사용량 (2026-11-24, Cost Explorer)
+
+11월 1~24일 계정 전체 약 0.28달러. 그중 Glimpse 스택(Lambda, API Gateway, DynamoDB, S3, Rekognition, CloudWatch, KMS)은 0.01달러 미만이다(Rekognition 0.005, S3 0.0012, CloudWatch 0.0015). 나머지 EC2·VPC·EFS 0.26달러는 이 계정의 다른 실습에서 나온 것으로 Glimpse와 무관하며, 확인 시점에 실행 중인 인스턴스·볼륨은 없었다.
+
+```powershell
+aws ce get-cost-and-usage --time-period Start=2026-11-01,End=2026-11-25 --granularity MONTHLY `
+  --metrics UnblendedCost --group-by Type=DIMENSION,Key=SERVICE --region us-east-1 `
+  --query "ResultsByTime[0].Groups[].[Keys[0],Metrics.UnblendedCost.Amount]" --output text
+```

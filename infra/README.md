@@ -56,7 +56,9 @@ sam deploy --config-env learnerlab
 
 ### 자동 확인 스크립트
 
-[smoke_test.py](smoke_test.py)는 배포된 API에 두 계정으로 M1·M2·M3 흐름 30개를 확인한다. 토큰 검사(401), 앨범 생성, 초대·참여, 업로드·확정·원본 체크섬, Worker 분석 완료, 얼굴 등록 검사·검색·철회, 5MB·형식 거절, 나가기 후 차단, 폐기한 링크 거절이 포함된다. 사진은 사람이 없거나 촬영·분석에 동의한 사람만 나온 것을 쓴다. Python 표준 라이브러리만 쓴다.
+[smoke_test.py](smoke_test.py)는 배포된 API에 두 계정으로 M1~M4 흐름 37개를 확인한다. 토큰 검사(401), 앨범 생성, 초대·참여, 업로드·확정·원본 체크섬, Worker 분석 완료, 얼굴 등록 검사·검색·철회, 5MB·형식 거절, 나가기 후 차단, 폐기한 링크 거절, 사진·앨범 삭제가 포함된다. 사진은 사람이 없거나 촬영·분석에 동의한 사람만 나온 것을 쓴다. 기본은 Python 표준 라이브러리만 쓴다.
+
+`--verify-cleanup glimpse-dev`를 붙이면 AWS 키로 서버 쪽도 7개 더 확인한다(AT-10, AT-12): 앨범 삭제 Job이 끝날 때까지 기다린 뒤 기록·S3 모든 버전·Collection·초대가 남지 않았는지, 모든 Job이 `SUCCEEDED`인지, DLQ가 비었는지 본다. 이때는 boto3가 필요하다.
 
 메일을 보내지 않는 테스트 계정 두 개를 만든다(관리자 권한 필요). 비밀번호는 8자 이상, 소문자와 숫자를 포함한다.
 
@@ -75,10 +77,10 @@ foreach ($n in 'a','b') {
 ```powershell
 $env:GLIMPSE_SMOKE_A_EMAIL = "glimpse-smoke-a@example.com"; $env:GLIMPSE_SMOKE_A_PASSWORD = "<비밀번호>"
 $env:GLIMPSE_SMOKE_B_EMAIL = "glimpse-smoke-b@example.com"; $env:GLIMPSE_SMOKE_B_PASSWORD = "<비밀번호>"
-python infra\smoke_test.py --api $Api --region us-east-1 --client-id $Client --photo .\photo.jpg
+python infra\smoke_test.py --api $Api --region us-east-1 --client-id $Client --photo .\photo.jpg --verify-cleanup glimpse-dev
 ```
 
-실행할 때마다 A 소유의 앨범이 하나 남는다(앨범 삭제는 M4). 2026-11-21 Learner Lab 배포에서 M3 포함 30/30 통과했다(사람이 없는 사진: 분석 NO_FACE, 등록 NO_FACE_FOUND).
+만든 앨범은 마지막에 스스로 삭제한다. 2026-11-24 Learner Lab 배포에서 44/44 통과했다(사람이 없는 사진: 분석 NO_FACE, 등록 NO_FACE_FOUND). 결과는 [docs/acceptance-tests.md](../docs/acceptance-tests.md)에 정리했다.
 
 ### 수동 확인
 
@@ -118,13 +120,11 @@ Invoke-RestMethod -Uri "$Api/albums/$($Album.albumId)/photos" -Headers $H
 
 ## 정리
 
-S3 버킷에 버전이 남아 있으면 스택을 삭제할 수 없다. 모든 버전을 먼저 지운 뒤 스택을 삭제한다.
+S3 버킷에 버전이 남아 있으면 스택을 삭제할 수 없고, Rekognition Collection은 실행 중에 만들어져 스택이 지우지 않는다. [teardown.py](teardown.py)가 둘을 먼저 지우고 스택을 삭제한 뒤, 남은 것이 없는지 확인한다.
 
 ```powershell
-$Bucket = aws cloudformation describe-stacks --stack-name glimpse-dev `
-  --query "Stacks[0].Outputs[?OutputKey=='PhotoBucketName'].OutputValue" --output text
-python -c "import boto3,sys; boto3.resource('s3').Bucket(sys.argv[1]).object_versions.delete()" $Bucket
-sam delete --stack-name glimpse-dev
+python infra\teardown.py --stack glimpse-dev --region us-east-1        # 무엇이 있는지 보기만 함
+python infra\teardown.py --stack glimpse-dev --region us-east-1 --yes  # 실제 삭제(되돌릴 수 없음)
 ```
 
-삭제 후 Cognito 사용자, DynamoDB 테이블, 로그 그룹도 함께 사라진다. 코드 롤백만으로는 데이터가 되돌아가지 않는다(설계서 20절).
+마지막에 스택·버킷·테이블·큐·사용자 풀·로그 그룹·Collection이 모두 없으면 `Nothing left`를 출력한다. Cognito 사용자도 함께 사라진다. 코드 롤백만으로는 데이터가 되돌아가지 않는다(설계서 20절).

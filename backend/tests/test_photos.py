@@ -175,6 +175,9 @@ def test_download_stays_on_pinned_version(album_id):
     query = parse_qs(urlparse(body["downloadUrl"]).query)
     assert query["versionId"] == [confirmed]
     assert query["response-content-disposition"] == [f'attachment; filename="{photo_id}.jpg"']
+    assert body["fileName"] == f"glimpse-{photo_id}.jpg"
+    assert body["mimeType"] == "image/jpeg"
+    assert body["checksumSha256"] == sha256_b64(JPEG)
 
     stored = boto3.client("s3").get_object(
         Bucket=os.environ["BUCKET_NAME"], Key=keys.photo_object_key(album_id, photo_id), VersionId=confirmed
