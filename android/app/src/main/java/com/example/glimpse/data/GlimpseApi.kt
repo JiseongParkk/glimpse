@@ -33,8 +33,19 @@ class GlimpseApi(
                 item.getString("status"),
                 item.getString("createdAt"),
                 item.getString("displayUrl"),
+                item.optBoolean("uploadedByMe", false),
             )
         }
+    }
+
+    /** Hides the photo at once; the server removes the file and face data afterwards (202). */
+    fun deletePhoto(albumId: String, photoId: String) {
+        call("DELETE", "/albums/${segment(albumId)}/photos/${segment(photoId)}")
+    }
+
+    /** Owner only. Every member loses access at once; cleanup continues on the server. */
+    fun deleteAlbum(albumId: String) {
+        call("DELETE", "/albums/${segment(albumId)}")
     }
 
     fun requestUpload(albumId: String, file: PhotoFile, requestId: String): UploadTicket {

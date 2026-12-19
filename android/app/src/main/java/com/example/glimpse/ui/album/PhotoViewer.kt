@@ -1,0 +1,96 @@
+package com.example.glimpse.ui.album
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.glimpse.R
+import com.example.glimpse.data.AlbumPhoto
+import com.example.glimpse.ui.ActionState
+import com.example.glimpse.ui.photo.RemoteThumbnail
+
+/**
+ * Screen S06 in a dialog: the photo, its analysis status and, for the uploader or
+ * the album owner, deletion (UC-10).
+ */
+@Composable
+internal fun PhotoViewerDialog(
+    photo: AlbumPhoto,
+    statusLabel: String,
+    canDelete: Boolean,
+    deleteState: ActionState,
+    onDelete: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var confirm by rememberSaveable(photo.id) { mutableStateOf(false) }
+    val busy = deleteState == ActionState.Busy
+    Dialog(onDismissRequest = { if (!busy) onClose() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(shape = RoundedCornerShape(24.dp), modifier = Modifier.widthIn(max = 600.dp).padding(16.dp)) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                RemoteThumbnail(
+                    photoId = photo.id,
+                    url = photo.displayUrl,
+                    contentDescription = stringResource(R.string.album_photo_description),
+                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(16.dp)),
+                    contentScale = ContentScale.Fit,
+                )
+                Text(statusLabel, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (deleteState is ActionState.Failed) {
+                    Text(deleteState.message, color = MaterialTheme.colorScheme.error)
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (canDelete) {
+                        OutlinedButton(
+                            onClick = { confirm = true },
+                            enabled = !busy,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        ) { Text(stringResource(R.string.delete_photo)) }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onClose, enabled = !busy) { Text(stringResource(R.string.close)) }
+                }
+            }
+        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(stringResource(R.string.delete_photo_title)) },
+            text = { Text(stringResource(R.string.delete_photo_message)) },
+            confirmButton = {
+                TextButton(onClick = { confirm = false; onDelete() }) {
+                    Text(stringResource(R.string.delete_photo), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}

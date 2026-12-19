@@ -9,8 +9,7 @@ from common.faces import CONSENT_VERSION
 from conftest import USER_A, USER_B, call, face_jpeg, sha256_b64
 from faces.handler import handler as faces
 from photos.handler import handler as photos
-from worker.handler import handler as worker
-from worker.handler import RetryLater
+from worker.handler import RetryLater, process_job
 
 USER_C = "33333333-cccc-4ccc-8ccc-333333333333"
 PROFILE = "PUT /albums/{albumId}/face-profile"
@@ -35,9 +34,9 @@ def join(album_id, user):
     assert call(albums, "POST /invitations/accept", user=user, body={"token": token})[0] == 200
 
 
-def stream_event(*job_ids):
-    return {"Records": [{"eventName": "INSERT", "dynamodb": {"Keys": {"PK": {"S": f"JOB#{j}"}, "SK": {"S": "META"}}}}
-                        for j in job_ids]}
+def run(*job_ids):
+    """Deliver each Job to the worker once, as one SQS message would."""
+    return {job_id: process_job(job_id) for job_id in job_ids}
 
 
 def upload(album_id, content, user=USER_A, request_id=None):
@@ -80,7 +79,7 @@ def reference_versions(album_id, user):
 def test_worker_indexes_faces_and_marks_ready(rekognition):
     album_id = new_album()
     photo_id, job_id = upload(album_id, face_jpeg("alice", "bob"))
-    assert worker(stream_event(job_id), None) == {job_id: "READY"}
+    assert run(job_id) == {job_id: "READY"}
 
     photo = photo_item(album_id, photo_id)
     assert (photo["status"], photo["faceCount"]) == ("READY", 2)
@@ -95,7 +94,7 @@ def test_worker_indexes_faces_and_marks_ready(rekognition):
 def test_photo_without_faces_is_no_face_and_stays_visible(rekognition):
     album_id = new_album()
     photo_id, job_id = upload(album_id, face_jpeg())
-    assert worker(stream_event(job_id), None)[job_id] == "NO_FACE"
+    assert run(job_id)[job_id] == "NO_FACE"
     _, listing = call(photos, "GET /albums/{albumId}/photos", path={"albumId": album_id})
     assert [(i["photoId"], i["status"]) for i in listing["items"]] == [(photo_id, "NO_FACE")]
 
@@ -103,9 +102,9 @@ def test_photo_without_faces_is_no_face_and_stays_visible(rekognition):
 def test_duplicate_delivery_does_not_call_rekognition_again(rekognition):
     album_id = new_album()
     _, job_id = upload(album_id, face_jpeg("alice"))
-    worker(stream_event(job_id), None)
+    run(job_id)
     indexed = len([c for c in rekognition.calls if c[0] == "index_faces"])
-    assert worker(stream_event(job_id), None) == {job_id: "already SUCCEEDED"}
+    assert run(job_id) == {job_id: "already SUCCEEDED"}
     assert len([c for c in rekognition.calls if c[0] == "index_faces"]) == indexed
 
 
@@ -114,10 +113,10 @@ def test_transient_error_is_retried_then_succeeds(rekognition):
     photo_id, job_id = upload(album_id, face_jpeg("alice"))
     rekognition.fail_next = ["ThrottlingException"]
     with pytest.raises(RetryLater):
-        worker(stream_event(job_id), None)
+        run(job_id)
     job = job_item(job_id)
     assert (job["status"], job["attemptCount"]) == ("RETRY_WAIT", 1)
-    assert worker(stream_event(job_id), None)[job_id] == "READY"
+    assert run(job_id)[job_id] == "READY"
     assert photo_item(album_id, photo_id)["status"] == "READY"
 
 
@@ -127,8 +126,8 @@ def test_repeated_failures_end_in_dead_and_failed_photo(rekognition):
     rekognition.fail_next = ["ThrottlingException"] * 5
     for _ in range(4):
         with pytest.raises(RetryLater):
-            worker(stream_event(job_id), None)
-    assert worker(stream_event(job_id), None)[job_id] == "dead"
+            run(job_id)
+    assert run(job_id)[job_id] == "dead"
     assert job_item(job_id)["status"] == "DEAD"
     assert photo_item(album_id, photo_id)["status"] == "FAILED"
 
@@ -137,14 +136,14 @@ def test_unreadable_image_fails_without_retry(rekognition):
     album_id = new_album()
     photo_id, job_id = upload(album_id, face_jpeg("alice"))
     rekognition.fail_next = ["InvalidImageFormatException"]
-    assert worker(stream_event(job_id), None)[job_id] == "FAILED"
+    assert run(job_id)[job_id] == "FAILED"
     assert (photo_item(album_id, photo_id)["status"], job_item(job_id)["status"]) == ("FAILED", "FAILED")
 
 
 def test_interrupted_attempt_faces_are_removed_before_reindexing(rekognition):
     album_id = new_album()
     photo_id, job_id = upload(album_id, face_jpeg("alice"))
-    worker(stream_event(job_id), None)
+    run(job_id)
     first_faces = list(job_item(job_id)["indexedFaceIds"])
     # Simulate a crash after indexing: the job is pending again with faces recorded.
     table().update_item(Key={"PK": keys.job_pk(job_id), "SK": keys.META},
@@ -153,7 +152,7 @@ def test_interrupted_attempt_faces_are_removed_before_reindexing(rekognition):
     table().update_item(Key={"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)},
                         UpdateExpression="SET #s = :p", ExpressionAttributeNames={"#s": "status"},
                         ExpressionAttributeValues={":p": "PROCESSING"})
-    worker(stream_event(job_id), None)
+    run(job_id)
     collection = rekognition.collections[f"glimpse-dev-{album_id}"]
     assert not set(first_faces) & set(collection)
     assert len(collection) == 1
@@ -165,17 +164,10 @@ def test_photo_changed_meanwhile_is_not_revived(rekognition):
     table().update_item(Key={"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)},
                         UpdateExpression="SET #s = :d", ExpressionAttributeNames={"#s": "status"},
                         ExpressionAttributeValues={":d": "DELETING"})
-    assert worker(stream_event(job_id), None)[job_id] == "stale"
+    assert run(job_id)[job_id] == "stale"
     assert photo_item(album_id, photo_id)["status"] == "DELETING"
     assert not [c for c in rekognition.calls if c[0] == "index_faces"]
 
-
-def test_reprocess_pending_recovers_jobs_without_events(rekognition):
-    album_id = new_album()
-    _, job_a = upload(album_id, face_jpeg("alice"))
-    _, job_b = upload(album_id, face_jpeg())
-    assert worker({"reprocessPending": True}, None) == {job_a: "READY", job_b: "NO_FACE"}
-    assert worker({"reprocessPending": True}, None) == {}  # nothing left to recover
 
 
 # ---------- Face profile (SD-04) ----------
@@ -234,7 +226,7 @@ def test_search_returns_my_photos_once_ranked(rekognition):
     group, job2 = upload(album_id, face_jpeg("bob", "alice", "alice"), user=USER_B)
     other, job3 = upload(album_id, face_jpeg("bob"))
     empty, job4 = upload(album_id, face_jpeg())
-    worker(stream_event(job1, job2, job3, job4), None)
+    run(job1, job2, job3, job4)
     register(album_id, face_jpeg("alice"))
 
     status, result = call(faces, SEARCH, path={"albumId": album_id}, body={})
@@ -250,7 +242,7 @@ def test_search_stays_inside_the_album(rekognition):
     album_a = new_album("A", "req-album-000a")
     album_b = new_album("B", "req-album-000b")
     _, job_b = upload(album_b, face_jpeg("alice"))
-    worker(stream_event(job_b), None)
+    run(job_b)
     register(album_a, face_jpeg("alice"))
     status, result = call(faces, SEARCH, path={"albumId": album_a}, body={})
     assert (status, result["items"]) == (200, [])
@@ -259,7 +251,7 @@ def test_search_stays_inside_the_album(rekognition):
 def test_search_reports_unanalyzed_photos(rekognition):
     album_id = new_album()
     done, job = upload(album_id, face_jpeg("alice"))
-    worker(stream_event(job), None)
+    run(job)
     upload(album_id, face_jpeg("alice"))  # not analyzed yet
     register(album_id, face_jpeg("alice"))
     _, result = call(faces, SEARCH, path={"albumId": album_id}, body={})
@@ -277,7 +269,7 @@ def test_search_needs_ready_profile_and_membership(rekognition):
 def test_search_skips_photos_no_longer_ready(rekognition):
     album_id = new_album()
     photo_id, job = upload(album_id, face_jpeg("alice"))
-    worker(stream_event(job), None)
+    run(job)
     register(album_id, face_jpeg("alice"))
     table().update_item(Key={"PK": keys.album_pk(album_id), "SK": keys.photo_sk(photo_id)},
                         UpdateExpression="SET #s = :d", ExpressionAttributeNames={"#s": "status"},

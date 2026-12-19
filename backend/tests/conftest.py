@@ -139,6 +139,13 @@ class FakeRekognition:
         ]
         return {"FaceMatches": matches[:MaxFaces]}
 
+    def delete_collection(self, CollectionId):
+        self.calls.append(("delete_collection", CollectionId))
+        if CollectionId not in self.collections:
+            self._raise("ResourceNotFoundException")
+        del self.collections[CollectionId]
+        return {"StatusCode": 200}
+
     def delete_faces(self, CollectionId, FaceIds):
         self.calls.append(("delete_faces", CollectionId, tuple(FaceIds)))
         for face_id in FaceIds:

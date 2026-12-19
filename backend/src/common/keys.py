@@ -54,7 +54,15 @@ def album_gsi_sk(album_id: str) -> str:
     return f"ALBUM#{album_id}"
 
 
+def album_originals_prefix(album_id: str) -> str:
+    return f"originals/{album_id}/"
+
+
+def album_references_prefix(album_id: str) -> str:
+    return f"references/{album_id}/"
+
+
 def photo_object_key(album_id: str, photo_id: str) -> str:
-    # Originals live under their own prefix; face reference photos will use a
+    # Originals live under their own prefix; face reference photos use a
     # separate prefix (design section 20) so IAM can scope each one.
-    return f"originals/{album_id}/{photo_id}"
+    return f"{album_originals_prefix(album_id)}{photo_id}"

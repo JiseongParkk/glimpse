@@ -186,6 +186,7 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
             detailAlbumId = albumId
             invite = InviteState.None
             leaveState = ActionState.Idle
+            deleteAlbumState = ActionState.Idle
         }
         detail = Loadable.Loading
         viewModelScope.launch {
@@ -238,6 +239,60 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
                 search = null
                 onLeft()
                 refreshAlbums()
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    // ----- Deletion (M4, UC-10 and UC-12) -----
+
+    var deleteAlbumState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+    var deletePhotoState by mutableStateOf<ActionState>(ActionState.Idle)
+        private set
+
+    fun deleteAlbum(albumId: String, onDeleted: () -> Unit) {
+        if (deleteAlbumState == ActionState.Busy) return
+        deleteAlbumState = ActionState.Busy
+        viewModelScope.launch {
+            deleteAlbumState = try {
+                repository.deleteAlbum(albumId)
+                ThumbnailCache.clear()
+                photosAlbumId = null
+                detailAlbumId = null
+                faceAlbumId = null
+                search = null
+                onDeleted()
+                refreshAlbums()
+                ActionState.Idle
+            } catch (error: GlimpseException) {
+                handle(error)
+                ActionState.Failed(error.message, error.code)
+            }
+        }
+    }
+
+    fun resetDeletePhoto() {
+        if (deletePhotoState != ActionState.Busy) deletePhotoState = ActionState.Idle
+    }
+
+    /** The photo leaves the list at once; the server finishes removing it in the background. */
+    fun deletePhoto(albumId: String, photoId: String, onDeleted: () -> Unit) {
+        if (deletePhotoState == ActionState.Busy) return
+        deletePhotoState = ActionState.Busy
+        viewModelScope.launch {
+            deletePhotoState = try {
+                repository.deletePhoto(albumId, photoId)
+                (photos as? Loadable.Ready)?.let { current ->
+                    if (photosAlbumId == albumId) photos = Loadable.Ready(current.value.filter { it.id != photoId })
+                }
+                (search as? Loadable.Ready)?.let { current ->
+                    search = Loadable.Ready(current.value.copy(photos = current.value.photos.filter { it.id != photoId }))
+                }
+                onDeleted()
                 ActionState.Idle
             } catch (error: GlimpseException) {
                 handle(error)
@@ -365,6 +420,8 @@ class GlimpseViewModel(private val repository: GlimpseRepository) : ViewModel() 
         faceRegistration = UploadState.Idle
         faceDeleteState = ActionState.Idle
         search = null
+        deleteAlbumState = ActionState.Idle
+        deletePhotoState = ActionState.Idle
         // A pending invite stays, so the next account to sign in can still accept it.
     }
 
