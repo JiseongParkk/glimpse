@@ -67,8 +67,8 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
     val albums = (model.albums as? Loadable.Ready)?.value.orEmpty()
     val selected = albums.firstOrNull { it.id == selectedId }
     val backToList = { route = "list" }
-    BackHandler(enabled = route == "detail" || route == "photo" || route == "settings") {
-        route = if (route == "photo" || route == "settings") "detail" else "list"
+    BackHandler(enabled = route in setOf("detail", "photo", "settings", "face")) {
+        route = if (route == "detail") "list" else "detail"
     }
 
     if (model.pendingInvite != null) {
@@ -87,9 +87,10 @@ fun AlbumsApp(repository: GlimpseRepository = GlimpseServices.repository) {
             onCreate = { title, requestId -> model.createAlbum(title, requestId) { route = "list" } },
         )
         route == "photo" && selected != null -> UploadPhotoScreen(model, selected, onBack = { route = "detail" })
+        route == "face" && selected != null -> FaceProfileScreen(model, selected, onBack = { route = "detail" })
         route == "detail" && selected != null -> AlbumDetailScreen(
             model = model, album = selected, onBack = backToList, onAddPhoto = { route = "photo" },
-            onSettings = { route = "settings" },
+            onSettings = { route = "settings" }, onManageFace = { route = "face" },
         )
         else -> AlbumListScreen(
             model = model,
@@ -266,6 +267,7 @@ private fun CreateAlbumScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AlbumDetailScreen(
     model: GlimpseViewModel,
@@ -273,11 +275,14 @@ private fun AlbumDetailScreen(
     onBack: () -> Unit,
     onAddPhoto: () -> Unit,
     onSettings: () -> Unit,
+    onManageFace: () -> Unit,
 ) {
     LaunchedEffect(album.id) {
         if (model.photosAlbumId != album.id) model.loadPhotos(album.id)
     }
     val photos = if (model.photosAlbumId == album.id) model.photos else Loadable.Loading
+    // 0 = all photos, 1 = my photos (S03). Preview mode has no face search.
+    var tab by rememberSaveable(album.id) { mutableStateOf(0) }
     Scaffold { insets ->
         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -294,19 +299,31 @@ private fun AlbumDetailScreen(
                 Text(album.title, style = MaterialTheme.typography.headlineMedium)
                 Text(roleLabel(album), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (!model.isRemote) PreviewNotice()
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.album_photos), style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f))
-                    if (model.isRemote) {
-                        TextButton(onClick = { model.loadPhotos(album.id) }) { Text(stringResource(R.string.refresh)) }
+                if (model.isRemote) {
+                    PrimaryTabRow(selectedTabIndex = tab) {
+                        Tab(selected = tab == 0, onClick = { tab = 0 },
+                            text = { Text(stringResource(R.string.tab_all_photos)) })
+                        Tab(selected = tab == 1, onClick = { tab = 1 },
+                            text = { Text(stringResource(R.string.tab_my_photos)) })
                     }
                 }
-                when (photos) {
-                    Loadable.Loading -> CircularProgressIndicator()
-                    is Loadable.Failed -> ErrorWithRetry(photos.message) { model.loadPhotos(album.id) }
-                    is Loadable.Ready ->
-                        if (photos.value.isEmpty()) Text(stringResource(R.string.album_no_photos))
-                        else PhotoGrid(photos.value)
+                if (tab == 1 && model.isRemote) {
+                    MyPhotosTab(model, album, onManageFace)
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.album_photos), style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f))
+                        if (model.isRemote) {
+                            TextButton(onClick = { model.loadPhotos(album.id) }) { Text(stringResource(R.string.refresh)) }
+                        }
+                    }
+                    when (photos) {
+                        Loadable.Loading -> CircularProgressIndicator()
+                        is Loadable.Failed -> ErrorWithRetry(photos.message) { model.loadPhotos(album.id) }
+                        is Loadable.Ready ->
+                            if (photos.value.isEmpty()) Text(stringResource(R.string.album_no_photos))
+                            else PhotoGrid(photos.value)
+                    }
                 }
                 Button(onClick = onAddPhoto, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(if (model.isRemote) R.string.upload_photo_action else R.string.preview_photo_action))

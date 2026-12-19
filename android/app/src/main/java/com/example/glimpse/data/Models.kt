@@ -12,6 +12,19 @@ data class AlbumDetail(val album: Album, val memberCount: Int)
 
 data class Invite(val id: String, val url: String, val expiresAt: String)
 
+/** The consent text shown in the app; must match the server's current version (design section 19). */
+const val FACE_CONSENT_VERSION = "glimpse-face-2026-11-v1"
+
+/** status: NONE, READY, REVOKING or REVOKED. */
+data class FaceProfile(val status: String, val consentedAt: String?, val currentConsentVersion: String) {
+    val isReady: Boolean get() = status == "READY"
+}
+
+data class FoundPhoto(val id: String, val similarity: Double, val displayUrl: String)
+
+/** [pendingCount] photos are not analyzed yet and so cannot appear in [photos]. */
+data class SearchResult(val photos: List<FoundPhoto>, val truncated: Boolean, val pendingCount: Int)
+
 /** Invite links look like `glimpse://invite?token=…`; a bare token is accepted too. */
 object InviteLinks {
     private val tokenPattern = Regex("^[A-Za-z0-9_-]{20,128}$")
